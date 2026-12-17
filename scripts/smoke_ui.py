@@ -401,13 +401,36 @@ def on_activate(a):
             ))
         ), timeout=12))
 
+    def step_shelf_line_stage(done):
+        def after_pick():
+            def click_stage():
+                def after_apply():
+                    def verify():
+                        cached = git_out("diff", "--cached")
+                        record("+world" in cached, "staged one line via shelf", cached[:160])
+                        js_json("""return {sections:[...document.querySelectorAll('.shelf .section-toggle')].map(e=>e.textContent.trim()), picked:document.querySelectorAll('.shelf .line-pick.picked').length};""", "line-stage", lambda out: snapshot("12b-shelf-line-staged", done))
+                    wait_cond("line stage applied", "[...document.querySelectorAll('.shelf .section-toggle')].some(e=>/Staged changes/.test(e.textContent))", lambda: GLib.timeout_add(300, lambda: (verify(), False)[1]), timeout=12)
+                js_raw("""(()=>{const b=document.querySelector('.shelf .select-bar .btn-primary'); if(!b) return 'MISSING'; b.click(); return b.innerText.trim();})()""", lambda out: (print("[click stage lines]", out, flush=True), after_apply()))
+            wait_cond("selected line bar", "document.querySelector('.shelf .select-bar .btn-primary') && /Stage 1 line/.test(document.querySelector('.shelf .select-bar .btn-primary').textContent)", click_stage, timeout=8)
+        click_js("first diff line pick", ".shelf .line-pick", after_pick)
+
+    def step_shelf_hunk_unstage(done):
+        def after_click():
+            def verify():
+                record(git_out("diff", "--cached") == "" and "+world" in git_out("diff"), "unstaged hunk via shelf")
+                js_json("""return {sections:[...document.querySelectorAll('.shelf .section-toggle')].map(e=>e.textContent.trim()), hunkBtn:document.querySelector('.shelf .hunk-btn')?.textContent.trim()};""", "hunk-unstage", lambda out: snapshot("12c-shelf-hunk-unstaged", done))
+            wait_cond("staged hunk removed", "![...document.querySelectorAll('.shelf .section-toggle')].some(e=>/Staged changes/.test(e.textContent))", lambda: GLib.timeout_add(300, lambda: (verify(), False)[1]), timeout=12)
+        def click_hunk():
+            js_raw("""(()=>{const b=document.querySelector('.shelf .hunk-btn'); if(!b) return 'MISSING'; b.click(); return b.textContent.trim();})()""", lambda out: (print("[click unstage hunk]", out, flush=True), after_click()))
+        wait_cond("staged diff hunk button", "document.querySelector('.shelf .hunk-btn') && /Unstage hunk/.test(document.querySelector('.shelf .hunk-btn').textContent)", click_hunk, timeout=12)
+
     def step_stage_one(done):
-        click_js("stage first file", ".shelf .file-row .row-action", lambda: wait_cond("staged section appears", "[...document.querySelectorAll('.shelf .section-toggle')].some(e=>/Staged changes/.test(e.textContent))", lambda: (
+        js_raw("""(()=>{const r=[...document.querySelectorAll('.shelf .file-row')].find(e=>e.querySelector('.fname')?.textContent==='README.md' && /Changes/.test(e.closest('.file-section')?.querySelector('.section-toggle')?.textContent||'')); if(!r) return 'MISSING'; const b=r.querySelector('.row-action'); if(!b) return 'MISSING'; b.click(); return 'stage README.md';})()""", lambda out: (print("[stage README]", out, flush=True), wait_cond("staged section appears", "[...document.querySelectorAll('.shelf .section-toggle')].some(e=>/Staged changes/.test(e.textContent))", lambda: (
             js_json("""return {sections:[...document.querySelectorAll('.shelf .section-toggle')].map(e=>e.textContent.trim()), gitStatus:null};""", "after-stage", lambda out: (
                 record("Staged changes" in out, "staged one file via shelf", out[:220]),
                 snapshot("13-shelf-staged", done),
             ))
-        ), timeout=12))
+        ), timeout=12)))
 
     def step_commit_one(done):
         set_input("commit message", "#commit-message", "smoke: commit from UI", lambda: (
@@ -440,6 +463,25 @@ def on_activate(a):
                 False,
             )[1])
         ), tag="textarea")
+
+    def step_discard(done):
+        discard_file = Path(REPO_PATH) / "discard-me.txt"
+        discard_file.write_text("throw away\n")
+
+        def click_discard():
+            def after_confirm_click():
+                def verify():
+                    record(not discard_file.exists() and git_out("status", "--porcelain") == "", "discard untracked file via shelf")
+                    js_json("""return {clean:document.querySelector('.shelf .clean-state')?.innerText.replace(/\\n+/g,' | ').slice(0,80), confirm:!!document.querySelector('.shelf .confirm-bar')};""", "discard", lambda out: snapshot("15b-shelf-discarded", done))
+                wait_cond("discard applied", "document.querySelector('.shelf .clean-state') && !document.querySelector('.shelf .confirm-bar')", lambda: GLib.timeout_add(300, lambda: (verify(), False)[1]), timeout=12)
+            def after_confirm(out):
+                js_json("""return {text:document.querySelector('.shelf .confirm-bar')?.innerText.replace(/\\n+/g,' | ').slice(0,120)};""", "discard-confirm", lambda o: snapshot("15a-shelf-discard-confirm", lambda: js_raw("""(()=>{const b=document.querySelector('.shelf .confirm-bar .btn-danger'); if(!b) return 'MISSING'; b.click(); return 'clicked discard';})()""", lambda o2: (print("[confirm discard]", o2, flush=True), after_confirm_click()))))
+            wait_cond("discard confirm bar", "document.querySelector('.shelf .confirm-bar .btn-danger')", lambda: js_raw("(()=>{const b=document.querySelector('.shelf .confirm-bar'); return b ? b.innerText.replace(/\\n+/g,' | ').slice(0,120) : 'MISSING';})()", after_confirm), timeout=8)
+
+        def refresh():
+            wait_cond("discard row visible", "[...document.querySelectorAll('.shelf .file-row .fname')].some(e=>e.textContent==='discard-me.txt')", lambda: js_raw("""(()=>{const r=[...document.querySelectorAll('.shelf .file-row')].find(e=>e.querySelector('.fname')?.textContent==='discard-me.txt'); if(!r) return 'MISSING'; const b=r.querySelector('.discard-action'); if(!b) return 'MISSING BTN'; b.click(); return 'clicked discard action';})()""", lambda out: (print("[click discard]", out, flush=True), click_discard())), timeout=12)
+
+        js_raw("""(()=>{const b=document.querySelector('.shelf button[aria-label="Refresh changes"]'); if(!b) return 'MISSING'; b.click(); return 'refreshed';})()""", lambda out: (print("[refresh shelf]", out, flush=True), refresh()))
 
     def step_branch(done):
         def after_switch(out):
@@ -589,10 +631,13 @@ def on_activate(a):
         ("add repo", step_add_repo),
         ("local shelf", step_open_local),
         ("shelf diff", step_shelf_diff),
+        ("shelf line stage", step_shelf_line_stage),
+        ("shelf hunk unstage", step_shelf_hunk_unstage),
         ("stage one", step_stage_one),
         ("commit one", step_commit_one),
         ("stage all", step_stage_all),
         ("commit two", step_commit_two),
+        ("discard", step_discard),
         ("branch", step_branch),
         ("close shelf", step_close_shelf),
         ("local view", step_local_view),

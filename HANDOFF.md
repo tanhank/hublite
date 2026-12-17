@@ -27,11 +27,12 @@ You are taking over **HubLite**, a lightweight native-feeling GitHub desktop cli
 
 ```
 app/main.py            (413 L) GTK/WebKit host, static server, JS↔Python bridge dispatch
-app/hublite/github.py  (549 L) GitHub REST client, in-memory TTL cache, normalizers, checks, search
-app/hublite/gitops.py  (449 L) local git operations via subprocess
-app/hublite/auth.py    ( 85 L) token discovery/keyring/gh fallback
-app/hublite/state.py   ( 73 L) JSON state at ~/.config/hublite/state.json (recent, locals)
-app/hublite/diffparse.py (92 L) unified diff/patch → hunks/lines; git diff metadata parser
+app/hublite/github.py  GitHub REST client, bounded ETag cache, retries, parallel home(), normalizers
+app/hublite/gitops.py  local git operations via subprocess, NUL-safe status, partial staging, discard
+app/hublite/auth.py    token discovery/keyring/gh fallback
+app/hublite/state.py   JSON state at ~/.config/hublite/state.json; locked in-memory mutations
+tests/                 backend unit tests (diffparse, gitops, github fake server, state)
+app/hublite/diffparse.py unified diff/patch → hunks/lines; no-newline/CRLF handling, patch reconstruction, reverse diff
 ui/index.html          strict CSP, mounts /src/main.ts
 ui/src/App.svelte      (193 L) shell, routing, modals/shelf, global keyboard shortcuts
 ui/src/app.css         (316 L) tokens + global component/classes + diff table styles
@@ -58,12 +59,12 @@ packaging/dev.hublite.app.desktop  installed to ~/.local/share/applications/
 
 ### Backend details / current behavior
 
-- `github.py`: `API = "https://api.github.com"`. `GitHub.request` builds a cache key `METHOD path sorted(params) bool(token)`, caches only GET with per-call TTL (mostly 12–60 s), and **clears the whole cache on any non-GET**, on `auth.set_token`, and on `auth.clear_token`. No ETag/If-None-Match, no Link-header pagination, no rate-limit handling beyond `_error_from_response`, no retries. `GitHub.home()` runs `/user` + three `/search/issues` calls + `/user/repos` **sequentially**.
+- `github.py`: `API = "https://api.github.com"`, overridable with `HUBLITE_API_BASE` or `GitHub(base_url=...)`. Bounded LRU cache (entry + byte caps) with ETag/If-None-Match revalidation; GETs retry network errors/5xx with short backoff; errors map to `auth`/`not_found`/`rate_limit`/`server`/`api`. `GitHub.home()` runs the three searches and `/user/repos` in parallel and also returns the normalized `user`; `home.load` returns fresh `bootstrap` data so the UI does not call `app.bootstrap` twice.
 - `github.py` hardcoded endpoints: issues list (`per_page=50`), issue detail + comments (`per_page=100`), PR list (`per_page=50`), PR files (`per_page=100`), PR reviews/comments (`per_page=100`), check-runs (`per_page=100`), branches (`per_page=100`), my repos (`per_page=100`), search repos (`per_page=12`).
-- `gitops.py`: `validate_path()` runs `git rev-parse --show-toplevel` on nearly every call. `status()` parses `git status --porcelain=v2 --branch` line-by-line (not `-z`), exposes staged/unstaged/untracked/unmerged per file. `diff_file()` parses unified diff; truncates over `LARGE_DIFF_LIMIT = 400_000` chars mid-stream. Staging is file-level only (`git add -- <files>`, `git reset HEAD -- <files>`, `git add -A`, etc.). No discard/restore, no hunk staging, no commit log, no stash, no tags/remotes management, no conflict resolution. `pull` is `--ff-only`; `checkout_pr` hardcodes `origin` and branch `pr-<number>`. `_locks` is `dict[str, threading.Lock]`.
+- `gitops.py`: `validate_path()` uses a bounded path/stat cache (cleared by `clear_path_cache()`). `status()` parses `git status --porcelain=v2 --branch -z --untracked-files=all`. `diff_file()` uses explicit `a/`/`b/` prefixes and truncates on line boundaries. `stage_lines`/`unstage_lines` rebuild a patch from selected hunk/line indexes and apply with `git apply --cached` (unstage reverses the diff). `discard` deletes untracked files and restores tracked files from the index. No commit log/stash/tags/remotes management/conflict resolution yet. `pull` is `--ff-only`; `checkout_pr` hardcodes `origin` and branch `pr-<number>`. `_locks` is `dict[str, threading.Lock]`.
 - `state.py`: `load()` reads JSON from disk each time; `remember_repo`/`add_local` do read-modify-write outside a single locked critical section (two concurrent bridge calls can lose updates). Writes are atomic via tmp + `os.replace`.
 - `auth.py`: `_load` runs keyring lookup and potentially `gh auth token` (subprocess timeout 12 s) on first token access, synchronous in whichever bridge worker first asks. No token validation caching beyond `github.user()` 60 s cache.
-- `diffparse.py`: parses hunk headers/lines; ignores lines starting with `\` (no-newline markers), does not reconstruct patches, blank lines inside hunks treated as context (handle carefully when building patches).
+- `diffparse.py`: parses hunk headers/lines (bounded by old/new counts), records `no_newline` on lines including the final context line, preserves CRLF via `split("\n")`, and exposes `build_patch` (unselected deletions become context, unselected additions are dropped) and `reverse_diff` for unstaging.
 - `app/main.py`: `bootstrap()` calls `github.user()` (network on startup when authenticated) and returns version/user/hasToken/tokenSource/authError/recent/locals. `Host` connects window title/load progress, routes external navigations to `xdg-open`, blocks new windows. `host_ref` keeps Host alive. `window_ref` is used for file dialog parent.
 - UI startup sequence: `App.onMount` → `bootstrapApp()` → `app.bootstrap`; Home mounts and calls `home.load`, then calls `refreshBootstrap()` after loading (logs showed `app.bootstrap` called twice at startup). Auth errors surface in welcome screen and sidebar.
 - Route state is in-memory only (no URL/deep links/persistence across restart): `home`, `repo` (owner, repo, tab, optional path/branch/issue/pull), `local` (path, label). History max 60.
@@ -169,6 +170,11 @@ Pick vertical slices and ship each with tests + smoke coverage:
 4. Test auth-missing and invalid-token states if touching bootstrap/auth/Home/Sidebar (script or DOM probe with fake `gh` in PATH and no DBus/keyring).
 5. Check git status clean, commit small logical commits with clear messages. Do not commit `ui/dist`, `ui/node_modules`, `__pycache__`, logs, or secrets.
 6. Update `README.md` (features/limitations) and this file's snapshot if architecture changes.
+
+## Progress log
+
+- Foundation pass done: `tests/` unit suite (42 tests), diff reconstruction with no-newline/CRLF support, `status -z` parsing, cached `validate_path`, atomic locked `state.py`, ETag cache + retries + parallel `home()` + `HUBLITE_API_BASE`, single startup bootstrap, stale-load guards in Home, and hunk/line stage/unstage + file discard with UI and smoke coverage (30 passed, 0 failed).
+- Measurements (home visible, warm network): before 2.36 s / 372,790 B bundle; after 2.60–3.20 s / 379,211 B (network timing varies by run). Python host RSS ~229 MB → ~234 MB; total process tree ~535 MB → ~545 MB.
 
 ## Suggested first assignment
 

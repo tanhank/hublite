@@ -203,7 +203,7 @@ export function closeModal(): void {
   app.modal = null;
 }
 
-function applyBootstrap(data: Bootstrap): void {
+export function applyBootstrap(data: Bootstrap): void {
   app.version = data.version || app.version;
   app.user = data.user;
   app.hasToken = data.hasToken;

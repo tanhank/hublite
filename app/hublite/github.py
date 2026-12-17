@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import base64
 import binascii
+import os
 import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -19,6 +22,9 @@ from .diffparse import parse_hunks, stats
 
 API = "https://api.github.com"
 UA = "HubLite/0.1"
+_CACHE_MAX_ENTRIES = 300
+_CACHE_MAX_BYTES = 8_000_000
+_RETRY_BASE = 0.2
 
 
 class ApiError(Exception):
@@ -32,34 +38,49 @@ class ApiError(Exception):
         return {"message": self.message, "status": self.status, "kind": self.kind}
 
 
-_cache: dict[str, tuple[float, Any]] = {}
+# key -> {"expires": float, "etag": str | None, "value": Any, "size": int}
+_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _cache_lock = threading.Lock()
+_cache_bytes = 0
 
 
-def _cache_get(key: str, ttl: float) -> Any | None:
-    if ttl <= 0:
-        return None
+def _estimate_size(value: Any) -> int:
+    try:
+        return len(str(value))
+    except Exception:
+        return 1024
+
+
+def _cache_lookup(key: str) -> dict[str, Any] | None:
     with _cache_lock:
         item = _cache.get(key)
-        if item and item[0] > time.time():
-            return item[1]
-    return None
+        if item is None:
+            return None
+        _cache.move_to_end(key)
+        return item
 
 
-def _cache_put(key: str, value: Any, ttl: float) -> None:
+def _cache_put(key: str, value: Any, ttl: float, etag: str | None = None) -> None:
+    global _cache_bytes
     if ttl <= 0:
         return
+    size = _estimate_size(value)
     with _cache_lock:
-        if len(_cache) > 400:
-            now = time.time()
-            for k in [k for k, v in _cache.items() if v[0] <= now]:
-                _cache.pop(k, None)
-        _cache[key] = (time.time() + ttl, value)
+        old = _cache.pop(key, None)
+        if old is not None:
+            _cache_bytes -= old.get("size", 0)
+        _cache[key] = {"expires": time.time() + ttl, "etag": etag, "value": value, "size": size}
+        _cache_bytes += size
+        while len(_cache) > _CACHE_MAX_ENTRIES or (_cache_bytes > _CACHE_MAX_BYTES and len(_cache) > 1):
+            _, evicted = _cache.popitem(last=False)
+            _cache_bytes -= evicted.get("size", 0)
 
 
 def clear_cache() -> None:
+    global _cache_bytes
     with _cache_lock:
         _cache.clear()
+        _cache_bytes = 0
 
 
 def _fmt_reset(value: str | None) -> str:
@@ -89,27 +110,80 @@ def _error_from_response(resp: requests.Response) -> ApiError:
     except ValueError:
         message = resp.text[:200]
     remaining = resp.headers.get("x-ratelimit-remaining")
+    retry_after = resp.headers.get("retry-after")
     if status == 401:
         return ApiError("GitHub sign-in expired or is invalid. Add a new token in Settings.", status, "auth")
-    if status == 403 and (remaining == "0" or "rate limit" in message.lower()):
-        return ApiError(f"GitHub API rate limit reached. {_fmt_reset(resp.headers.get('x-ratelimit-reset'))}", status, "rate_limit")
+    if status == 403 and (remaining == "0" or "rate limit" in message.lower() or retry_after):
+        if retry_after and retry_after.isdigit():
+            detail = f"Try again in about {retry_after} seconds."
+        else:
+            detail = _fmt_reset(resp.headers.get("x-ratelimit-reset"))
+        return ApiError(f"GitHub API rate limit reached. {detail}", status, "rate_limit")
     if status == 404:
         return ApiError("Not found — it may be private, deleted, or you may not have access.", status, "not_found")
     if status == 429:
         return ApiError("GitHub asked us to slow down. Try again in a moment.", status, "rate_limit")
+    if status >= 500:
+        return ApiError(f"GitHub had a server problem ({status}). Try again in a moment.", status, "server")
     if not message:
         message = f"GitHub request failed ({status})."
     return ApiError(message, status, "api")
 
 
 class GitHub:
-    def __init__(self) -> None:
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": UA,
-        })
+    def __init__(self, base_url: str | None = None) -> None:
+        self.base_url = (base_url or os.environ.get("HUBLITE_API_BASE") or API).rstrip("/")
+        self._local = threading.local()
+
+    def _session(self) -> requests.Session:
+        # requests.Session is not safe to share across threads; keep one per thread.
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update({
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": UA,
+            })
+            self._local.session = session
+        return session
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        params: dict[str, Any] | None,
+        json: Any | None,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> requests.Response:
+        attempts = 3 if method == "GET" else 1
+        last_exc: requests.RequestException | None = None
+        for attempt in range(attempts):
+            try:
+                resp = self._session().request(method, url, params=params, json=json, headers=headers, timeout=timeout)
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt < attempts - 1:
+                    time.sleep(_RETRY_BASE * (2 ** attempt))
+                    continue
+                break
+            if resp.status_code >= 500 and attempt < attempts - 1:
+                time.sleep(_RETRY_BASE * (2 ** attempt))
+                continue
+            return resp
+        raise ApiError(f"Couldn't reach GitHub. Check your connection. ({last_exc.__class__.__name__ if last_exc else 'Error'})", None, "network") from last_exc
+
+    def validate_token(self, token: str) -> dict[str, Any]:
+        url = self.base_url + "/user"
+        headers = {"Authorization": f"Bearer {token}"}
+        resp = self._send("GET", url, None, None, headers, 15)
+        if resp.status_code == 401:
+            raise ApiError("GitHub rejected that token. Check that it hasn't expired and has repo access.", 401, "auth")
+        if resp.status_code >= 400:
+            exc = _error_from_response(resp)
+            raise ApiError(f"GitHub returned {resp.status_code} while checking the token.", exc.status, exc.kind)
+        return resp.json() if resp.content else {}
 
     # ---------------------------------------------------------------- transport
     def request(
@@ -127,22 +201,24 @@ class GitHub:
         if need_auth and not token:
             raise ApiError("Sign in with GitHub to do that. Add a token in Settings or log in with `gh auth login`.", None, "auth")
         key = f"{method} {path} {sorted((params or {}).items())} {bool(token)}"
-        cached = _cache_get(key, ttl) if method == "GET" else None
-        if cached is not None:
-            return cached
+        cached = _cache_lookup(key) if method == "GET" and ttl > 0 else None
+        if cached is not None and cached["expires"] > time.time():
+            return cached["value"]
         headers: dict[str, str] = {}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        url = path if path.startswith("https://") else API + path
-        try:
-            resp = self.session.request(method, url, params=params, json=json, headers=headers, timeout=timeout)
-        except requests.RequestException as exc:
-            raise ApiError(f"Couldn't reach GitHub. Check your connection. ({exc.__class__.__name__})", None, "network") from exc
+        if cached is not None and cached.get("etag"):
+            headers["If-None-Match"] = cached["etag"]
+        url = path if path.startswith(("https://", "http://")) else self.base_url + path
+        resp = self._send(method, url, params, json, headers, timeout)
+        if resp.status_code == 304 and cached is not None:
+            _cache_put(key, cached["value"], ttl, cached.get("etag"))
+            return cached["value"]
         if resp.status_code >= 400:
             raise _error_from_response(resp)
         data = None if resp.status_code == 204 or not resp.content else resp.json()
         if method == "GET":
-            _cache_put(key, data, ttl)
+            _cache_put(key, data, ttl, resp.headers.get("etag"))
         else:
             # Any write can change lists, issue/PR state, comments, reviews, etc.
             clear_cache()
@@ -292,12 +368,30 @@ class GitHub:
     def home(self) -> dict[str, Any]:
         me = self.get("/user", need_auth=True, ttl=60)
         login = me["login"]
-        review = self._search_issues(f"is:pr is:open review-requested:{login}", 8)
-        mine = self._search_issues(f"is:pr is:open author:{login}", 8)
-        issues = self._search_issues(f"is:issue is:open assignee:{login}", 8)
-        repos_raw = self.get("/user/repos", {"sort": "pushed", "direction": "desc", "per_page": 6, "affiliation": "owner,collaborator,organization_member"}, need_auth=True, ttl=60)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            review_f = pool.submit(self._search_issues, f"is:pr is:open review-requested:{login}", 8)
+            mine_f = pool.submit(self._search_issues, f"is:pr is:open author:{login}", 8)
+            issues_f = pool.submit(self._search_issues, f"is:issue is:open assignee:{login}", 8)
+            repos_f = pool.submit(
+                self.get,
+                "/user/repos",
+                {"sort": "pushed", "direction": "desc", "per_page": 6, "affiliation": "owner,collaborator,organization_member"},
+                need_auth=True,
+                ttl=60,
+            )
+            review = review_f.result()
+            mine = mine_f.result()
+            issues = issues_f.result()
+            repos_raw = repos_f.result()
         return {
             "login": login,
+            "user": {
+                "login": me.get("login"),
+                "name": me.get("name"),
+                "avatar_url": me.get("avatar_url"),
+                "html_url": me.get("html_url"),
+                "public_repos": me.get("public_repos"),
+            },
             "review_requested": review,
             "your_pulls": mine,
             "assigned_issues": issues,

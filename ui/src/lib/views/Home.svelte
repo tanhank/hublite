@@ -5,7 +5,7 @@
   } from '@lucide/svelte';
   import { call, errText } from '../bridge';
   import {
-    app, openRepo, openAddRepo, openSettings, openLocalFolder, openShelf, cloneRepo, toast, localFor, refreshBootstrap,
+    app, openRepo, openAddRepo, openSettings, openLocalFolder, openShelf, cloneRepo, toast, localFor, applyBootstrap,
   } from '../app.svelte';
   import { compactNumber, repoHue, timeAgo } from '../format';
   import type { HomeData } from '../types';
@@ -16,6 +16,7 @@
   let loading = $state(true);
   let error = $state<string | null>(null);
   let loadedOnce = $state(false);
+  let loadSeq = 0;
 
   async function load(silent = false) {
     if (!app.user && !app.hasToken) {
@@ -24,19 +25,23 @@
       loading = false;
       return;
     }
+    const id = ++loadSeq;
     if (!silent) loading = true;
     error = null;
     try {
       const result = await call<HomeData>('home.load');
+      if (id !== loadSeq) return;
       data = result;
       loadedOnce = true;
-      // The host remembers recently pushed repos; refresh so the sidebar lists them too.
-      refreshBootstrap().catch(() => {});
+      // home.load also returns fresh bootstrap data (including remembered
+      // repos), so no second app.bootstrap round trip is needed here.
+      if (result.bootstrap) applyBootstrap(result.bootstrap);
     } catch (err) {
+      if (id !== loadSeq) return;
       error = errText(err);
       if (!loadedOnce) data = null;
     } finally {
-      loading = false;
+      if (id === loadSeq) loading = false;
     }
   }
 

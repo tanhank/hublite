@@ -3,12 +3,12 @@
   import {
     GitBranch, RefreshCw, Download, Upload, ArrowDownToLine, Plus, Minus, FileText, CheckCircle2, CircleAlert,
     ChevronDown, ChevronRight, GitCommitHorizontal, GitPullRequest, X, FileQuestion, FileDiff,
-    ArrowUp, ArrowDown, ListPlus, ListMinus,
+    ArrowUp, ArrowDown, ListPlus, ListMinus, RotateCcw,
   } from '@lucide/svelte';
   import { call, errText } from '../bridge';
   import { notifyGitChanged, setModal, toast } from '../app.svelte';
   import { fileDir, fileName, statusColor, statusLabel } from '../format';
-  import type { BranchList, FileDiff as FileDiffData, GitStatus, StatusFile } from '../types';
+  import type { BranchList, DiffLineSelection, FileDiff as FileDiffData, GitStatus, StatusFile } from '../types';
   import DiffView from './DiffView.svelte';
 
   let {
@@ -53,12 +53,18 @@
   let loadedPath = '';
   let statusReq = 0;
   let diffReq = 0;
+  let picked = $state<Record<string, boolean>>({});
+  let discardTarget = $state<StatusFile | null>(null);
+  let diffNonce = $state(0);
 
   const stagedFiles = $derived(status ? status.files.filter((f) => f.staged) : []);
   const unstagedFiles = $derived(status ? status.files.filter((f) => f.unstaged) : []);
   const totalChanged = $derived(status ? status.files.length : 0);
   const canCreatePr = $derived(!!(owner && repo && status?.branch && !status.detached && status.branch !== defaultBranch));
   const selectedKey = $derived(selected ? `${selected.staged ? 's' : 'w'}:${selected.path}` : '');
+  const selectedFile = $derived(selected && status ? status.files.find((f) => f.path === selected!.path) || null : null);
+  const canPartial = $derived(!!(selected && diff && !diff.binary && !diff.truncated && !diff.untracked && !selectedFile?.unmerged && diff.hunks.length > 0));
+  const pickedCount = $derived(Object.values(picked).filter(Boolean).length);
 
   function applyStatus(st: GitStatus): void {
     status = st;
@@ -128,6 +134,8 @@
       newBranchOpen = false;
       newBranchName = '';
       actionError = null;
+      discardTarget = null;
+      picked = {};
       status = null;
       branches = null;
       loadAll();
@@ -136,16 +144,19 @@
 
   $effect(() => {
     const sel = selected;
+    diffNonce;
     if (!sel || !path) {
       diff = null;
       diffLoading = false;
       diffError = null;
+      picked = {};
       return;
     }
     const id = ++diffReq;
     diffLoading = true;
     diffError = null;
     diff = null;
+    picked = {};
     call<FileDiffData>('git.diff', { path, file: sel.path, staged: sel.staged, untracked: sel.untracked })
       .then((res) => {
         if (id === diffReq) diff = res;
@@ -210,6 +221,47 @@
 
   function unstageAll() {
     act('unstage-all', () => call<GitStatus>('git.unstage_all', { path }));
+  }
+
+  async function applySelection(selection: DiffLineSelection[]) {
+    if (!selected || !selection.length || busy) return;
+    const file = selected.path;
+    const staged = selected.staged;
+    const msg = staged ? 'Unstaged selected lines.' : 'Staged selected lines.';
+    await act(staged ? 'unstage-lines' : 'stage-lines', () =>
+      call<GitStatus>(staged ? 'git.unstage_lines' : 'git.stage_lines', { path, file, hunks: selection }), msg);
+    picked = {};
+    diffNonce += 1;
+  }
+
+  function applyHunk(hunkIndex: number, lines: number[]) {
+    applySelection([{ hunk: hunkIndex, lines }]);
+  }
+
+  function applyPicked() {
+    if (!diff || !selected) return;
+    const selection: DiffLineSelection[] = [];
+    diff.hunks.forEach((h, hi) => {
+      const lines: number[] = [];
+      h.lines.forEach((ln, li) => {
+        if (ln.kind !== 'ctx' && picked[`${hi}:${li}`]) lines.push(li);
+      });
+      if (lines.length) selection.push({ hunk: hi, lines });
+    });
+    if (selection.length) applySelection(selection);
+  }
+
+  function askDiscard(f: StatusFile) {
+    discardTarget = f;
+  }
+
+  async function confirmDiscard() {
+    const f = discardTarget;
+    if (!f || busy) return;
+    discardTarget = null;
+    await act('discard', () => call<GitStatus>('git.discard', { path, files: [f.path] }), `Discarded changes to ${f.path}.`);
+    picked = {};
+    diffNonce += 1;
   }
 
   async function commit() {
@@ -375,6 +427,15 @@
     </div>
   {/if}
 
+  {#if discardTarget}
+    <div class="confirm-bar">
+      <CircleAlert size={15} />
+      <span class="grow">Discard changes to <strong class="mono">{discardTarget.path}</strong>? This can't be undone.</span>
+      <button class="btn btn-sm btn-danger" onclick={confirmDiscard} disabled={!!busy}>Discard</button>
+      <button class="btn btn-sm" onclick={() => (discardTarget = null)}>Cancel</button>
+    </div>
+  {/if}
+
   {#if error && !status}
     <div class="center-pad">
       <div class="error-box"><CircleAlert size={16} /><div class="grow">{error}</div><button class="btn btn-sm" onclick={() => loadAll()}>Retry</button></div>
@@ -443,6 +504,7 @@
                         {#if fileDir(f.path)}<span class="fdir truncate" title={f.path}>{fileDir(f.path)}</span>{/if}
                       </span>
                       <button class="btn btn-ghost btn-sm btn-icon row-action" onclick={(e) => { e.stopPropagation(); stageFile(f); }} disabled={!!busy} title="Stage this file" aria-label="Stage file"><Plus size={14} /></button>
+                      <button class="btn btn-ghost btn-sm btn-icon row-action discard-action" onclick={(e) => { e.stopPropagation(); askDiscard(f); }} disabled={!!busy} title="Discard changes" aria-label="Discard changes"><RotateCcw size={13} /></button>
                     </div>
                   {/each}
                 {/if}
@@ -512,12 +574,27 @@
             {#if diff && !diff.binary}
               <span class="diff-stats"><span class="add">+{diff.additions}</span> <span class="del">−{diff.deletions}</span></span>
             {/if}
+            {#if !selected.staged && selectedFile}
+              <button class="btn btn-sm btn-ghost" onclick={() => askDiscard(selectedFile!)} disabled={!!busy} title="Discard changes to this file"><RotateCcw size={13} /> Discard</button>
+            {/if}
             {#if selected.staged}
               <button class="btn btn-sm" onclick={() => { const f = status?.files.find((x) => x.path === selected?.path); if (f) unstageFile(f); }} disabled={!!busy}><Minus size={13} /> Unstage</button>
             {:else}
               <button class="btn btn-sm" onclick={() => { const f = status?.files.find((x) => x.path === selected?.path); if (f) stageFile(f); }} disabled={!!busy}><Plus size={13} /> Stage</button>
             {/if}
           </div>
+          {#if canPartial}
+            <div class="select-bar">
+              <span class="muted tiny">{selected.staged ? 'Pick lines or a hunk to unstage' : 'Pick lines or a hunk to stage'}</span>
+              <span class="spacer"></span>
+              {#if pickedCount > 0}
+                <button class="btn btn-sm btn-primary" onclick={applyPicked} disabled={!!busy}>
+                  {selected.staged ? 'Unstage' : 'Stage'} {pickedCount} line{pickedCount === 1 ? '' : 's'}
+                </button>
+                <button class="btn btn-sm btn-ghost" onclick={() => (picked = {})} disabled={!!busy}>Clear</button>
+              {/if}
+            </div>
+          {/if}
           <div class="diff-body">
             {#if diffLoading && !diff}
               <div class="loading-row"><span class="spinner"></span> Loading diff…</div>
@@ -529,7 +606,16 @@
               {:else if diff.empty || diff.hunks.length === 0}
                 <div class="diff-note"><FileDiff size={22} /><div><strong>No text changes</strong><div class="muted small">The file may only have mode or rename changes, or the diff is empty.</div></div></div>
               {:else}
-                <DiffView hunks={diff.hunks} maxLines={2000} />
+                <DiffView
+                  hunks={diff.hunks}
+                  maxLines={2000}
+                  selectable={canPartial}
+                  {picked}
+                  hunkLabel={selected.staged ? 'Unstage hunk' : 'Stage hunk'}
+                  busy={!!busy}
+                  onpick={(k) => (picked = { ...picked, [k]: !picked[k] })}
+                  onhunk={applyHunk}
+                />
                 {#if diff.truncated}<div class="diff-trunc-note tiny muted">Diff was large and has been truncated for speed.</div>{/if}
               {/if}
             {/if}
@@ -555,6 +641,10 @@
   .new-branch-row { display: flex; align-items: center; gap: 7px; padding: 8px 12px; border-bottom: 1px solid var(--border-muted); background: var(--bg-inset); flex: 0 0 auto; }
   .branch-input { height: 28px; font-size: 12.5px; font-family: var(--mono); flex: 1; min-width: 80px; }
   .action-error { padding: 8px 12px 0; flex: 0 0 auto; }
+  .confirm-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px; background: color-mix(in srgb, var(--red) 10%, var(--bg)); border-bottom: 1px solid color-mix(in srgb, var(--red) 35%, var(--border)); color: var(--text); font-size: 12.5px; flex: 0 0 auto; }
+  .confirm-bar .mono { font-family: var(--mono); font-size: 12px; }
+  .select-bar { display: flex; align-items: center; gap: 7px; padding: 5px 11px; border-bottom: 1px solid var(--border-muted); background: var(--bg-inset); flex: 0 0 auto; }
+  .discard-action:hover:not(:disabled) { color: var(--red); }
   .center-pad { padding: 30px 16px; }
   .changes-grid { display: grid; grid-template-columns: 296px minmax(0, 1fr); flex: 1; min-height: 0; }
   .changes.embedded .changes-grid { height: min(720px, calc(100vh - 260px)); min-height: 460px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import stat
 import subprocess
 import threading
@@ -10,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import auth, state
-from .diffparse import parse_git_diff
+from .diffparse import build_patch, parse_git_diff, reverse_diff, truncate_diff
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
@@ -18,6 +19,9 @@ LARGE_DIFF_LIMIT = 400_000
 
 _locks: dict[str, threading.Lock] = {}
 _locks_guard = threading.Lock()
+_path_cache: dict[str, tuple[str, int, int]] = {}
+_path_guard = threading.Lock()
+_PATH_CACHE_MAX = 128
 
 
 class GitError(Exception):
@@ -45,7 +49,7 @@ def _askpass_path() -> str:
             "#!/bin/sh\n"
             'case "$1" in\n'
             "  *sername*|*Username*) printf '%s\\n' 'x-access-token' ;;\n"
-            '  *) printf \'%s\\n\' "$HUBLITE_GIT_TOKEN" ;;\n'
+            "  *) printf '%s\\n' \"$HUBLITE_GIT_TOKEN\" ;;\n"
             "esac\n"
         )
         helper.chmod(stat.S_IRWXU)
@@ -71,6 +75,14 @@ def _short_error(stderr: str, stdout: str = "") -> str:
         return "Git needs your name and email. Set them with `git config --global user.name` and `user.email`."
     if "not a git repository" in low:
         return "That folder isn't a git repository."
+    if "detached head" in low:
+        return "You're on a detached HEAD. Switch to a branch first."
+    if "couldn't find remote ref" in low:
+        return "The remote doesn't have that branch or pull request ref."
+    if "already exists" in low and "branch" in low:
+        return "A branch with that name already exists."
+    if "patch does not apply" in low or "patch failed" in low:
+        return "That change no longer applies. Refresh the diff and try again."
     lines = [l.strip() for l in text.splitlines() if l.strip() and not l.startswith("hint:")]
     msg = lines[0] if lines else "Git command failed."
     if msg.lower().startswith("fatal: "):
@@ -85,6 +97,7 @@ def _run(
     need_auth: bool = False,
     check: bool = True,
     timeout: int = 90,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
@@ -105,6 +118,7 @@ def _run(
             text=True,
             timeout=timeout,
             check=False,
+            input=input_text,
         )
     except FileNotFoundError as exc:
         raise GitError("`git` isn't installed. Install git and try again.") from exc
@@ -116,16 +130,35 @@ def _run(
 
 
 # ------------------------------------------------------------------ paths/remotes
+def clear_path_cache() -> None:
+    with _path_guard:
+        _path_cache.clear()
+
+
 def validate_path(path: str) -> str:
     if not path or not str(path).strip():
         raise GitError("Choose a repository folder first.")
     p = Path(os.path.expanduser(str(path).strip())).resolve()
-    if not p.is_dir():
+    key = str(p)
+    try:
+        st = p.stat()
+    except OSError as exc:
+        raise GitError("That folder doesn't exist.") from exc
+    if not stat.S_ISDIR(st.st_mode):
         raise GitError("That folder doesn't exist.")
+    with _path_guard:
+        cached = _path_cache.get(key)
+    if cached and cached[1] == st.st_ino and cached[2] == st.st_mtime_ns and os.path.isdir(cached[0]):
+        return cached[0]
     proc = _run(["rev-parse", "--show-toplevel"], cwd=str(p), check=False)
     if proc.returncode != 0:
         raise GitError("That folder isn't a git repository.")
-    return proc.stdout.strip()
+    top = proc.stdout.strip()
+    with _path_guard:
+        if len(_path_cache) >= _PATH_CACHE_MAX:
+            _path_cache.pop(next(iter(_path_cache)))
+        _path_cache[key] = (top, st.st_ino, st.st_mtime_ns)
+    return top
 
 
 def parse_github_remote(url: str | None) -> tuple[str, str] | None:
@@ -172,53 +205,57 @@ def _has_head(path: str) -> bool:
     return _run(["rev-parse", "--verify", "--quiet", "HEAD"], cwd=path, check=False).returncode == 0
 
 
-def status(path: str) -> dict[str, Any]:
-    top = validate_path(path)
-    proc = _run(["-c", "core.quotePath=false", "status", "--porcelain=v2", "--branch"], cwd=top)
+def _parse_status_z(out: str) -> dict[str, Any]:
     branch = ""
     upstream = ""
     ahead = behind = 0
     oid = ""
     has_head = False
     files: list[dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
-        if line.startswith("# branch.oid "):
-            oid = line[len("# branch.oid "):].strip()
+    tokens = out.split("\0")
+    i = 0
+    while i < len(tokens):
+        rec = tokens[i]
+        i += 1
+        if not rec:
+            continue
+        if rec.startswith("# branch.oid "):
+            oid = rec[len("# branch.oid "):]
             has_head = oid != "(initial)"
-        elif line.startswith("# branch.head "):
-            branch = line[len("# branch.head "):].strip()
-        elif line.startswith("# branch.upstream "):
-            upstream = line[len("# branch.upstream "):].strip()
-        elif line.startswith("# branch.ab "):
-            parts = line.split()
+        elif rec.startswith("# branch.head "):
+            branch = rec[len("# branch.head "):]
+        elif rec.startswith("# branch.upstream "):
+            upstream = rec[len("# branch.upstream "):]
+        elif rec.startswith("# branch.ab "):
+            parts = rec.split()
             if len(parts) >= 4:
                 try:
                     ahead, behind = int(parts[2].lstrip("+")), int(parts[3].lstrip("-"))
                 except ValueError:
                     pass
-        elif line.startswith("1 "):
-            parts = line.split(" ", 8)
+        elif rec.startswith("1 "):
+            parts = rec.split(" ", 8)
             if len(parts) < 9:
                 continue
             xy, file_path = parts[1], parts[8]
             files.append(_file_entry(file_path, xy[0], xy[1], None, False))
-        elif line.startswith("2 "):
-            parts = line.split(" ", 9)
+        elif rec.startswith("2 "):
+            parts = rec.split(" ", 9)
             if len(parts) < 10:
                 continue
-            xy, rest = parts[1], parts[9]
-            file_path, _, orig = rest.partition("\t")
+            xy, file_path = parts[1], parts[9]
+            orig = tokens[i] if i < len(tokens) else ""
+            i += 1
             files.append(_file_entry(file_path, xy[0], xy[1], orig or None, False))
-        elif line.startswith("u "):
-            parts = line.split(" ", 10)
+        elif rec.startswith("u "):
+            parts = rec.split(" ", 10)
             if len(parts) < 11:
                 continue
             xy, file_path = parts[1], parts[10]
             files.append(_file_entry(file_path, xy[0], xy[1], None, True))
-        elif line.startswith("? "):
-            files.append(_file_entry(line[2:], ".", "?", None, False, untracked=True))
+        elif rec.startswith("? "):
+            files.append(_file_entry(rec[2:], ".", "?", None, False, untracked=True))
     return {
-        "path": top,
         "branch": branch,
         "detached": branch == "HEAD",
         "has_head": has_head,
@@ -226,7 +263,26 @@ def status(path: str) -> dict[str, Any]:
         "ahead": ahead,
         "behind": behind,
         "files": files,
-        "dirty": bool(files),
+    }
+
+
+def status(path: str) -> dict[str, Any]:
+    top = validate_path(path)
+    proc = _run(
+        ["-c", "core.quotePath=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
+        cwd=top,
+    )
+    parsed = _parse_status_z(proc.stdout)
+    return {
+        "path": top,
+        "branch": parsed["branch"],
+        "detached": parsed["detached"],
+        "has_head": parsed["has_head"],
+        "upstream": parsed["upstream"],
+        "ahead": parsed["ahead"],
+        "behind": parsed["behind"],
+        "files": parsed["files"],
+        "dirty": bool(parsed["files"]),
     }
 
 
@@ -257,16 +313,14 @@ def _file_entry(file_path: str, index_status: str, work_status: str, orig_path: 
 def _safe_rel(file_path: str) -> str:
     file_path = file_path.strip()
     p = Path(file_path)
-    if not file_path or p.is_absolute() or ".." in p.parts:
+    if not file_path or p.is_absolute() or ".." in p.parts or "\0" in file_path:
         raise GitError("Invalid file path.")
     return file_path
 
 
 # ------------------------------------------------------------------ diffs
-def diff_file(path: str, file_path: str, staged: bool = False, untracked: bool = False) -> dict[str, Any]:
-    top = validate_path(path)
-    rel = _safe_rel(file_path)
-    base = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--unified=3"]
+def _diff_paths(top: str, rel: str, staged: bool, untracked: bool) -> tuple[str | None, str | None, str]:
+    base = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/"]
     if untracked:
         proc = _run([*base, "--no-index", "--", "/dev/null", rel], cwd=top, check=False)
         if proc.returncode not in (0, 1):
@@ -275,12 +329,14 @@ def diff_file(path: str, file_path: str, staged: bool = False, untracked: bool =
         proc = _run([*base, "--cached", "--", rel], cwd=top)
     else:
         proc = _run([*base, "--", rel], cwd=top)
-    text = proc.stdout
-    if len(text) > LARGE_DIFF_LIMIT:
-        text = text[:LARGE_DIFF_LIMIT]
-        truncated = True
-    else:
-        truncated = False
+    return proc.stdout
+
+
+def diff_file(path: str, file_path: str, staged: bool = False, untracked: bool = False) -> dict[str, Any]:
+    top = validate_path(path)
+    rel = _safe_rel(file_path)
+    raw = _diff_paths(top, rel, staged, untracked)
+    text, truncated = truncate_diff(raw, LARGE_DIFF_LIMIT)
     out = parse_git_diff(text)
     out["truncated"] = truncated
     out["path"] = rel
@@ -330,16 +386,123 @@ def unstage_all(path: str) -> dict[str, Any]:
     return status(top)
 
 
+def _selection_map(selection: Any, hunks: list[dict[str, Any]]) -> dict[int, set[int]]:
+    if isinstance(selection, dict):
+        items = [{"hunk": int(k), "lines": v} for k, v in selection.items()]
+    elif isinstance(selection, list):
+        items = selection
+    else:
+        raise GitError("No lines selected.")
+    chosen: dict[int, set[int]] = {}
+    total = 0
+    for item in items:
+        if not isinstance(item, dict):
+            raise GitError("Invalid line selection.")
+        try:
+            hi = int(item.get("hunk", -1))
+            lines = [int(x) for x in (item.get("lines") or [])]
+        except (TypeError, ValueError) as exc:
+            raise GitError("Invalid line selection.") from exc
+        if hi < 0 or hi >= len(hunks):
+            raise GitError("Invalid line selection.")
+        valid = {li for li, ln in enumerate(hunks[hi]["lines"]) if ln["kind"] != "ctx"}
+        for li in lines:
+            if li not in valid:
+                raise GitError("Invalid line selection.")
+        if lines:
+            chosen.setdefault(hi, set()).update(lines)
+            total += len(set(lines))
+    if total == 0:
+        raise GitError("Select at least one changed line.")
+    return chosen
+
+
+def _apply_partial(path: str, file_path: str, selection: Any, staged_diff: bool) -> dict[str, Any]:
+    top = validate_path(path)
+    rel = _safe_rel(file_path)
+    with _lock_for(top):
+        raw = _diff_paths(top, rel, staged_diff, False)
+        text, truncated = truncate_diff(raw, LARGE_DIFF_LIMIT)
+        diff = parse_git_diff(text)
+        if truncated:
+            raise GitError("This diff is too large for line-by-line staging.")
+        if diff["binary"]:
+            raise GitError("Binary files can't be staged line by line.")
+        if not diff["hunks"]:
+            raise GitError("There are no changes to apply.")
+        chosen = _selection_map(selection, diff["hunks"])
+        try:
+            if staged_diff:
+                # Apply the reverse change to the index: build a patch from
+                # index -> HEAD and stage the selected lines into the index.
+                rev_old, rev_new, rev_hunks = reverse_diff(diff)
+                patch = build_patch(rev_old, rev_new, rev_hunks, chosen)
+            else:
+                patch = build_patch(diff["old_path"], diff["new_path"], diff["hunks"], chosen)
+        except ValueError as exc:
+            raise GitError(str(exc)) from exc
+        args = ["apply", "--cached", "--whitespace=nowarn", "-"]
+        proc = _run(args, cwd=top, check=False, input_text=patch)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            raise GitError(_short_error(err) or "Could not apply that selection.")
+    return status(top)
+
+
+def stage_lines(path: str, file_path: str, selection: Any) -> dict[str, Any]:
+    return _apply_partial(path, file_path, selection, staged_diff=False)
+
+
+def unstage_lines(path: str, file_path: str, selection: Any) -> dict[str, Any]:
+    return _apply_partial(path, file_path, selection, staged_diff=True)
+
+
+def discard(path: str, files: list[str]) -> dict[str, Any]:
+    top = validate_path(path)
+    rels = [_safe_rel(f) for f in files if f]
+    if not rels:
+        raise GitError("No files selected.")
+    with _lock_for(top):
+        st = status(top)
+        by_path = {f["path"]: f for f in st["files"]}
+        tracked: list[str] = []
+        for rel in rels:
+            info = by_path.get(rel)
+            if info and info.get("untracked"):
+                target = (Path(top) / rel).resolve()
+                top_path = Path(top).resolve()
+                if target != top_path and top_path not in target.parents:
+                    raise GitError("Invalid file path.")
+                try:
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    elif target.exists() or target.is_symlink():
+                        target.unlink()
+                except OSError as exc:
+                    raise GitError(f"Couldn't delete {rel}: {exc.strerror or exc}") from exc
+            elif info:
+                if info.get("unmerged"):
+                    raise GitError("Resolve conflicts in your terminal before discarding this file.")
+                tracked.append(rel)
+            else:
+                raise GitError(f"{rel} has no changes to discard.")
+        if tracked:
+            proc = _run(["restore", "--worktree", "--", *tracked], cwd=top, check=False)
+            if proc.returncode != 0:
+                _run(["checkout", "--", *tracked], cwd=top)
+    return status(top)
+
+
 def commit(path: str, message: str, amend: bool = False) -> dict[str, Any]:
     top = validate_path(path)
     message = (message or "").strip()
     if not message:
         raise GitError("Write a commit message first.")
     with _lock_for(top):
-        st = status(top)
-        has_staged = any(f["staged"] for f in st["files"])
-        if not has_staged and not amend:
-            raise GitError("Stage some changes before committing.")
+        if not amend:
+            proc = _run(["diff", "--cached", "--quiet"], cwd=top, check=False)
+            if proc.returncode == 0:
+                raise GitError("Stage some changes before committing.")
         args = ["commit", "-m", message]
         if amend:
             args.append("--amend")

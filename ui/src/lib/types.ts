@@ -78,6 +78,7 @@ export interface HomeData {
   your_pulls: WorkItem[];
   assigned_issues: WorkItem[];
   recent_repos: RepoSummary[];
+  bootstrap?: Bootstrap;
 }
 
 export interface ReadmeData {
@@ -193,6 +194,12 @@ export interface DiffLine {
   old_no: number | null;
   new_no: number | null;
   text: string;
+  no_newline?: boolean;
+}
+
+export interface DiffLineSelection {
+  hunk: number;
+  lines: number[];
 }
 
 export interface Hunk {

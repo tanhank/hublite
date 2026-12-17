@@ -29,11 +29,10 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("WebKit2", "4.1")
 
 from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
-import requests  # noqa: E402
 
 from hublite import auth, gitops, state  # noqa: E402
 from hublite.gitops import GitError  # noqa: E402
-from hublite.github import API, ApiError, GitHub  # noqa: E402
+from hublite.github import ApiError, GitHub  # noqa: E402
 
 VERSION = "0.1.0"
 DEBUG = os.environ.get("HUBLITE_DEBUG", "") not in {"", "0"}
@@ -69,18 +68,7 @@ def set_token(token: str) -> dict[str, Any]:
     token = (token or "").strip()
     if not token:
         raise ApiError("Paste a GitHub token first.", None, "validation")
-    try:
-        resp = requests.get(
-            f"{API}/user",
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "HubLite/0.1", "Accept": "application/vnd.github+json"},
-            timeout=15,
-        )
-    except requests.RequestException as exc:
-        raise ApiError("Couldn't reach GitHub to check that token.", None, "network") from exc
-    if resp.status_code == 401:
-        raise ApiError("GitHub rejected that token. Check that it hasn't expired and has repo access.", None, "auth")
-    if resp.status_code >= 400:
-        raise ApiError(f"GitHub returned {resp.status_code} while checking the token.", resp.status_code, "api")
+    github.validate_token(token)
     try:
         auth.save_token(token)
     except Exception as exc:
@@ -102,6 +90,16 @@ def home_load() -> dict[str, Any]:
             state.remember_repo(repo)
         except Exception:
             pass
+    stored = state.load()
+    data["bootstrap"] = {
+        "version": VERSION,
+        "user": data.get("user"),
+        "hasToken": bool(auth.get_token()),
+        "tokenSource": auth.source(),
+        "authError": None,
+        "recent": stored.get("recent", []),
+        "locals": stored.get("locals", []),
+    }
     return data
 
 
@@ -208,6 +206,9 @@ METHODS = {
     "git.diff": lambda p: gitops.diff_file(str(p.get("path") or ""), str(p.get("file") or ""), bool(p.get("staged")), bool(p.get("untracked"))),
     "git.stage": lambda p: gitops.stage(str(p.get("path") or ""), list(p.get("files") or [])),
     "git.unstage": lambda p: gitops.unstage(str(p.get("path") or ""), list(p.get("files") or [])),
+    "git.stage_lines": lambda p: gitops.stage_lines(str(p.get("path") or ""), str(p.get("file") or ""), p.get("hunks") or []),
+    "git.unstage_lines": lambda p: gitops.unstage_lines(str(p.get("path") or ""), str(p.get("file") or ""), p.get("hunks") or []),
+    "git.discard": lambda p: gitops.discard(str(p.get("path") or ""), list(p.get("files") or [])),
     "git.stage_all": lambda p: gitops.stage_all(str(p.get("path") or "")),
     "git.unstage_all": lambda p: gitops.unstage_all(str(p.get("path") or "")),
     "git.commit": lambda p: gitops.commit(str(p.get("path") or ""), str(p.get("message") or ""), bool(p.get("amend"))),

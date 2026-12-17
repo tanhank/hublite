@@ -27,12 +27,18 @@ You can paste or replace a token in **Settings → GitHub account**. Classic tok
 - **Repositories**: code browser with directory navigation and file viewer, README rendering with relative image/link rewriting, and a branch switcher.
 - **Issues**: list by open/closed, issue detail with comments, create issue, comment, close/reopen.
 - **Pull requests**: list by filter, conversation view, commit count and checks status, files changed with unified diffs, comment, review (approve/request changes/comment), merge, create PR, checkout a PR branch into a local clone.
-- **Local Git**: add/open local folders, clone from GitHub, per-repo changes shelf with file-level stage/unstage, commit (including amend), branch create/switch, fetch/pull (fast-forward only)/push, ahead/behind status. Repositories without a GitHub remote get a full-page local changes view.
+- **Local Git**: add/open local folders, clone from GitHub, per-repo changes shelf with file-level and hunk/line-level staging and unstaging, discard changes with confirmation, commit (including amend), branch create/switch, fetch/pull (fast-forward only)/push, ahead/behind status. Repositories without a GitHub remote get a full-page local changes view.
 - **Navigation & UX**: Ctrl+K command palette (actions, recent repos, local clones, `owner/repo` jump, repo search), back/forward, refresh, light/dark theme, toasts, keyboard shortcuts.
 
 ## Verification
 
-The end-to-end smoke test drives the real GTK/WebKit app through DOM automation, hits the GitHub API read-only for a few public repos, and exercises local stage/commit/branch/push/fetch/pull against temporary local repos (including a local bare origin), never mutating remote GitHub data:
+Backend unit tests (stdlib `unittest`) use temp repos and an in-process fake GitHub API server; they never touch real GitHub or the real config/keyring:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The end-to-end smoke test drives the real GTK/WebKit app through DOM automation, hits the GitHub API read-only for a few public repos, and exercises local line/hunk staging, discard, commit, branch, push, fetch and pull against temporary local repos (including a local bare origin), never mutating remote GitHub data:
 
 ```bash
 timeout 280s python3 -u scripts/smoke_ui.py
@@ -55,6 +61,7 @@ app/hublite/state.py   recent repos, local clones, JSON state
 app/hublite/diffparse.py unified diff / patch parsing
 ui/                    Svelte 5 + TypeScript + Vite frontend
 scripts/smoke_ui.py    end-to-end UI smoke test
+tests/                 backend unit tests (diffparse, gitops, github, state)
 assets/hublite.svg     app icon
 run.sh                 launcher
 ```
@@ -63,7 +70,7 @@ State lives in `~/.config/hublite/state.json` (`HUBLITE_CONFIG_DIR` overrides). 
 
 ## Known limitations (MVP)
 
-- Staging and discarding are file-level only; no hunk/line staging.
+- Discarding is file-level only; staging/unstaging supports hunks and individual lines for tracked text files.
 - Lists are capped (issues/PRs ~50, branches ~100); no pagination/infinite scroll.
 - README is only rendered at the repository root on the default branch.
 - No realtime notifications, no diff-line comments or threaded review replies.
