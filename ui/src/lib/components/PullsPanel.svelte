@@ -11,34 +11,54 @@
   type Filter = 'open' | 'merged' | 'closed';
   let filter = $state<Filter>('open');
   let pulls = $state<PullSummary[]>([]);
+  let page = $state(1);
+  let hasMore = $state(false);
   let loading = $state(true);
+  let loadingMore = $state(false);
   let error = $state<string | null>(null);
   let req = 0;
 
-  async function load() {
+  async function load(append = false) {
     const id = ++req;
-    loading = true;
-    error = null;
+    const nextPage = append ? page + 1 : 1;
+    if (append) {
+      loadingMore = true;
+    } else {
+      loading = true;
+      error = null;
+    }
     try {
-      const rows = await call<PullSummary[]>('pulls.list', { owner, repo, filter });
-      if (id === req) pulls = rows;
+      const rows = await call<PullSummary[]>('pulls.list', { owner, repo, filter, page: nextPage });
+      if (id !== req) return;
+      if (append) {
+        const seen = new Set(pulls.map((p) => p.number));
+        const merged = [...pulls, ...rows.filter((r) => !seen.has(r.number))];
+        pulls = merged;
+      } else {
+        pulls = rows;
+      }
+      page = nextPage;
+      hasMore = rows.length >= 50 || (filter !== 'open' && rows.length > 0 && nextPage < 5);
     } catch (err) {
       if (id === req) {
         error = errText(err);
-        pulls = [];
+        if (!append) pulls = [];
       }
     } finally {
-      if (id === req) loading = false;
+      if (id === req) {
+        loading = false;
+        loadingMore = false;
+      }
     }
   }
 
   $effect(() => {
     filter;
-    load();
+    load(false);
   });
 
   onMount(() => {
-    const refresh = () => load();
+    const refresh = () => load(false);
     window.addEventListener('hublite:refresh', refresh);
     window.addEventListener('hublite:pulls-changed', refresh);
     return () => {
@@ -58,7 +78,7 @@
   </div>
 
   {#if error}
-    <div class="error-box"><CircleAlert size={16} /><div class="grow">{error}</div><button class="btn btn-sm" onclick={load}>Retry</button></div>
+    <div class="error-box"><CircleAlert size={16} /><div class="grow">{error}</div><button class="btn btn-sm" onclick={() => load(false)}>Retry</button></div>
   {:else if loading}
     <div class="card list">
       {#each [1, 2, 3, 4, 5] as _}
@@ -78,8 +98,22 @@
     <div class="card list pulls-list">
       {#each pulls as pr (pr.number)}
         <button class="list-row" onclick={() => onopen(pr.number)}>
-          <span class="row-icon" class:icon-green={!pr.merged && !pr.draft} class:icon-purple={pr.merged} class:icon-red={!pr.merged && !pr.draft && false} class:icon-muted={!pr.merged && pr.draft}>
-            {#if pr.merged}<GitMerge size={17} />{:else if pr.draft}<GitPullRequestDraft size={17} />{:else}<GitPullRequest size={17} />{/if}
+          <span
+            class="row-icon"
+            class:icon-green={pr.state === 'open' && !pr.merged && !pr.draft}
+            class:icon-purple={pr.merged}
+            class:icon-red={pr.state === 'closed' && !pr.merged}
+            class:icon-muted={pr.state === 'open' && !pr.merged && pr.draft}
+          >
+            {#if pr.merged}
+              <GitMerge size={17} />
+            {:else if pr.state === 'closed'}
+              <GitPullRequestClosed size={17} />
+            {:else if pr.draft}
+              <GitPullRequestDraft size={17} />
+            {:else}
+              <GitPullRequest size={17} />
+            {/if}
           </span>
           <span class="grow">
             <span class="row-title">{pr.title}</span>
@@ -98,6 +132,13 @@
         </button>
       {/each}
     </div>
+    {#if hasMore}
+      <div class="load-more-row">
+        <button class="btn btn-sm" onclick={() => load(true)} disabled={loadingMore}>
+          {#if loadingMore}<span class="spinner" style="width:12px;height:12px;border-width:2px"></span> Loading…{:else}Load more pull requests{/if}
+        </button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -112,4 +153,5 @@
   .branch-pair { display: inline-flex; align-items: center; gap: 4px; }
   .branch-pair code { font-family: var(--mono); font-size: 11px; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; color: var(--muted); }
   .merged-text { color: var(--purple); }
+  .load-more-row { display: flex; justify-content: center; padding: 4px 0 8px; }
 </style>

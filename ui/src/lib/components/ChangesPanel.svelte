@@ -3,12 +3,12 @@
   import {
     GitBranch, RefreshCw, Download, Upload, ArrowDownToLine, Plus, Minus, FileText, CheckCircle2, CircleAlert,
     ChevronDown, ChevronRight, GitCommitHorizontal, GitPullRequest, X, FileQuestion, FileDiff,
-    ArrowUp, ArrowDown, ListPlus, ListMinus, RotateCcw,
+    ArrowUp, ArrowDown, ListPlus, ListMinus, RotateCcw, Clock,
   } from '@lucide/svelte';
   import { call, errText } from '../bridge';
   import { notifyGitChanged, setModal, toast } from '../app.svelte';
-  import { fileDir, fileName, statusColor, statusLabel } from '../format';
-  import type { BranchList, DiffLineSelection, FileDiff as FileDiffData, GitStatus, StatusFile } from '../types';
+  import { fileDir, fileName, statusColor, statusLabel, timeAgo } from '../format';
+  import type { BranchList, CommitDetailData, CommitLogData, DiffLineSelection, FileDiff as FileDiffData, GitStatus, LocalCommit, StashEntry, StatusFile } from '../types';
   import DiffView from './DiffView.svelte';
 
   let {
@@ -57,6 +57,19 @@
   let discardTarget = $state<StatusFile | null>(null);
   let diffNonce = $state(0);
 
+  let mode = $state<'changes' | 'history'>('changes');
+  let commits = $state<LocalCommit[]>([]);
+  let commitsHasMore = $state(false);
+  let historyLoading = $state(false);
+  let historyError = $state<string | null>(null);
+  let selectedSha = $state<string | null>(null);
+  let commitDetail = $state<CommitDetailData | null>(null);
+  let commitLoading = $state(false);
+  let commitError = $state<string | null>(null);
+  let historyReq = 0;
+  let commitReq = 0;
+  let stashes = $state<StashEntry[]>([]);
+
   const stagedFiles = $derived(status ? status.files.filter((f) => f.staged) : []);
   const unstagedFiles = $derived(status ? status.files.filter((f) => f.unstaged) : []);
   const totalChanged = $derived(status ? status.files.length : 0);
@@ -99,13 +112,15 @@
     if (!silent) loading = true;
     error = null;
     try {
-      const [st, br] = await Promise.all([
+      const [st, br, sl] = await Promise.all([
         call<GitStatus>('git.status', { path }),
         call<BranchList>('git.branches', { path }),
+        call<StashEntry[]>('git.stash_list', { path }).catch(() => [] as StashEntry[]),
       ]);
       if (id !== statusReq) return;
       applyStatus(st);
       branches = br;
+      stashes = sl;
     } catch (err) {
       if (id !== statusReq) return;
       error = errText(err);
@@ -138,6 +153,14 @@
       picked = {};
       status = null;
       branches = null;
+      mode = 'changes';
+      commits = [];
+      commitsHasMore = false;
+      selectedSha = null;
+      commitDetail = null;
+      commitError = null;
+      historyError = null;
+      stashes = [];
       loadAll();
     }
   });
@@ -333,9 +356,72 @@
     }
   }
 
+  async function loadHistory(append = false) {
+    const id = ++historyReq;
+    if (!append) {
+      historyLoading = true;
+      historyError = null;
+    }
+    try {
+      const skip = append ? commits.length : 0;
+      const res = await call<CommitLogData>('git.log', { path, limit: 40, skip });
+      if (id !== historyReq) return;
+      commits = append ? [...commits, ...res.commits] : res.commits;
+      commitsHasMore = res.has_more;
+      if (!selectedSha && commits.length > 0) {
+        selectedSha = commits[0].sha;
+      }
+    } catch (err) {
+      if (id === historyReq) historyError = errText(err);
+    } finally {
+      if (id === historyReq) historyLoading = false;
+    }
+  }
+
+  $effect(() => {
+    if (mode === 'history' && path) {
+      loadHistory(false);
+    }
+  });
+
+  $effect(() => {
+    const sha = selectedSha;
+    if (mode !== 'history' || !sha || !path) {
+      commitDetail = null;
+      commitLoading = false;
+      commitError = null;
+      return;
+    }
+    const id = ++commitReq;
+    commitLoading = true;
+    commitError = null;
+    call<CommitDetailData>('git.show_commit', { path, sha })
+      .then((res) => {
+        if (id === commitReq) commitDetail = res;
+      })
+      .catch((err) => {
+        if (id === commitReq) commitError = errText(err);
+      })
+      .finally(() => {
+        if (id === commitReq) commitLoading = false;
+      });
+  });
+
+  async function stashPush() {
+    await act('stash', () => call<GitStatus>('git.stash_push', { path }), 'Stashed local changes.');
+    stashes = await call<StashEntry[]>('git.stash_list', { path }).catch(() => stashes);
+  }
+
+  async function stashPop() {
+    if (!stashes.length) return;
+    await act('stash-pop', () => call<GitStatus>('git.stash_pop', { path, ref: stashes[0].ref }), 'Restored latest stash.');
+    stashes = await call<StashEntry[]>('git.stash_list', { path }).catch(() => []);
+  }
+
   function refresh() {
     loadAll(true);
     reloadBranches();
+    if (mode === 'history') loadHistory(false);
   }
 </script>
 
@@ -380,8 +466,26 @@
         <span class="aheadbehind behind" title={`${status.behind} commit(s) behind ${status.upstream || 'remote'}`}><ArrowDown size={11} />{status.behind}</span>
       {/if}
     </div>
+    <div class="seg mode-seg">
+      <button class:active={mode === 'changes'} onclick={() => (mode = 'changes')}>
+        <FileDiff size={12} /> Changes{#if totalChanged > 0} <span class="badge-count">{totalChanged}</span>{/if}
+      </button>
+      <button class:active={mode === 'history'} onclick={() => (mode = 'history')}>
+        <Clock size={12} /> History
+      </button>
+    </div>
     <span class="spacer"></span>
     <div class="row sync-actions">
+      {#if status && status.dirty}
+        <button class="btn btn-sm" onclick={stashPush} disabled={!!busy} title="Stash all local changes (including untracked)">
+          {#if busy === 'stash'}<span class="spinner" style="width:12px;height:12px;border-width:2px"></span>{:else}<ArrowDown size={13} />{/if} Stash
+        </button>
+      {/if}
+      {#if stashes.length > 0}
+        <button class="btn btn-sm" onclick={stashPop} disabled={!!busy} title={`Pop ${stashes[0].message}`}>
+          {#if busy === 'stash-pop'}<span class="spinner" style="width:12px;height:12px;border-width:2px"></span>{:else}<ArrowUp size={13} />{/if} Pop stash <span class="btn-count">{stashes.length}</span>
+        </button>
+      {/if}
       <button class="btn btn-sm" onclick={() => sync('fetch')} disabled={!!busy || !status} title="Fetch from origin">
         {#if busy === 'fetch'}<span class="spinner" style="width:12px;height:12px;border-width:2px"></span>{:else}<Download size={13} />{/if} Fetch
       </button>
@@ -442,6 +546,102 @@
     </div>
   {:else if loading && !status}
     <div class="center-pad"><div class="loading-row"><span class="spinner"></span> Reading repository status…</div></div>
+  {:else if status && mode === 'history'}
+    <div class="changes-grid">
+      <div class="files-col">
+        <div class="files-scroll">
+          {#if historyError}
+            <div style="padding:12px"><div class="error-box"><CircleAlert size={15} /><div class="grow">{historyError}</div></div></div>
+          {:else if historyLoading && commits.length === 0}
+            <div class="center-pad"><div class="loading-row"><span class="spinner"></span> Loading history…</div></div>
+          {:else if commits.length === 0}
+            <div class="clean-state">
+              <span class="clean-icon"><Clock size={22} /></span>
+              <div class="semibold">No commits yet</div>
+              <div class="muted small">Make your first commit in the Changes tab.</div>
+            </div>
+          {:else}
+            {#each commits as c (c.sha)}
+              <div
+                class="file-row commit-item"
+                class:active={selectedSha === c.sha}
+                role="button"
+                tabindex="0"
+                onclick={() => (selectedSha = c.sha)}
+                onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectedSha = c.sha; } }}
+              >
+                <div class="commit-item-body">
+                  <div class="commit-item-subj truncate" title={c.subject}>{c.subject}</div>
+                  <div class="commit-item-meta">
+                    <span class="mono">{c.short_sha}</span>
+                    <span>· {c.author}</span>
+                    <span>· {timeAgo(c.date)}</span>
+                  </div>
+                  {#if c.refs.length > 0}
+                    <div class="commit-refs">
+                      {#each c.refs.slice(0, 3) as ref (ref)}
+                        <span class="ref-tag">{ref}</span>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+            {#if commitsHasMore}
+              <div class="load-more-pad">
+                <button class="btn btn-sm" onclick={() => loadHistory(true)} disabled={historyLoading}>Load more commits</button>
+              </div>
+            {/if}
+          {/if}
+        </div>
+      </div>
+
+      <div class="diff-col">
+        {#if !selectedSha}
+          <div class="diff-empty">
+            <span class="clean-icon"><GitCommitHorizontal size={22} /></span>
+            <div class="semibold">Select a commit</div>
+            <div class="muted small">Pick any commit on the left to inspect its diff.</div>
+          </div>
+        {:else if commitLoading && !commitDetail}
+          <div class="center-pad"><div class="loading-row"><span class="spinner"></span> Loading commit…</div></div>
+        {:else if commitError}
+          <div style="padding:16px"><div class="error-box"><CircleAlert size={15} /><div class="grow">{commitError}</div></div></div>
+        {:else if commitDetail}
+          <div class="diff-head commit-detail-head">
+            <div class="grow min-w-0">
+              <div class="semibold truncate" title={commitDetail.commit.subject}>{commitDetail.commit.subject}</div>
+              <div class="muted tiny mt-4">
+                <span class="mono">{commitDetail.commit.short_sha}</span> · {commitDetail.commit.author} · {timeAgo(commitDetail.commit.date)} · {commitDetail.files.length} file{commitDetail.files.length === 1 ? '' : 's'}
+              </div>
+            </div>
+          </div>
+          <div class="diff-body commit-diffs">
+            {#if commitDetail.commit.body}
+              <pre class="commit-body-text">{commitDetail.commit.body}</pre>
+            {/if}
+            {#each commitDetail.files as cf (cf.filename)}
+              <section class="commit-file-card">
+                <header class="commit-file-head">
+                  <FileText size={13} class="muted" />
+                  <span class="diff-file truncate">{cf.filename}</span>
+                  <span class="spacer"></span>
+                  <span class="diff-stats"><span class="add">+{cf.additions}</span> <span class="del">−{cf.deletions}</span></span>
+                </header>
+                {#if cf.binary}
+                  <div class="diff-note small">Binary file — diff not shown.</div>
+                {:else if cf.hunks.length > 0}
+                  <DiffView hunks={cf.hunks} maxLines={1200} />
+                {/if}
+              </section>
+            {/each}
+            {#if commitDetail.truncated}
+              <div class="diff-trunc-note tiny muted">Commit diff was large and has been truncated for speed.</div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </div>
   {:else if status}
     <div class="changes-grid">
       <div class="files-col">
@@ -692,4 +892,19 @@
     .changes-grid { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
     .files-col { border-right: none; border-bottom: 1px solid var(--border); max-height: 280px; }
   }
+  .mode-seg button { font-size: 12px; height: 26px; padding: 0 9px; }
+  .commit-item { padding: 8px 11px; }
+  .commit-item-body { display: flex; flex-direction: column; gap: 3px; min-width: 0; width: 100%; }
+  .commit-item-subj { font-size: 12.5px; font-weight: 500; color: var(--text); }
+  .commit-item-meta { display: flex; flex-wrap: wrap; gap: 4px; font-size: 11px; color: var(--muted); }
+  .commit-item-meta .mono { font-family: var(--mono); color: var(--accent); }
+  .commit-refs { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .ref-tag { font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); }
+  .load-more-pad { padding: 10px; display: flex; justify-content: center; }
+  .commit-detail-head { padding: 10px 14px; }
+  .commit-diffs { padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+  .commit-body-text { margin: 0; padding: 10px 12px; border-radius: 7px; background: var(--panel); border: 1px solid var(--border-muted); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: var(--muted); }
+  .commit-file-card { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg); }
+  .commit-file-head { display: flex; align-items: center; gap: 7px; padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--border-muted); }
+  .min-w-0 { min-width: 0; }
 </style>

@@ -1,9 +1,8 @@
 <script lang="ts">
-  import { HardDrive, FolderGit2, Trash2, ExternalLink, RefreshCw, CircleAlert } from '@lucide/svelte';
+  import { HardDrive, FolderGit2, Trash2, ExternalLink, CircleAlert } from '@lucide/svelte';
   import { call, errText, openExternal } from '../bridge';
   import { app, navigate, openRepo, openShelf, refreshBootstrap, toast } from '../app.svelte';
   import type { Route } from '../app.svelte';
-  import { repoHue } from '../format';
   import ChangesPanel from '../components/ChangesPanel.svelte';
 
   let { route }: { route: Extract<Route, { name: 'local' }> } = $props();
@@ -79,7 +78,7 @@
       repoFullName={info?.full_name || null}
       owner={info?.owner || null}
       repo={info?.repo || null}
-      defaultBranch={info?.name === 'main' ? 'main' : 'main'}
+      defaultBranch="main"
       embedded
     />
   {/if}

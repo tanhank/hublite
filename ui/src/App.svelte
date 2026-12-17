@@ -88,10 +88,6 @@
   onMount(() => {
     bootstrapApp();
     window.addEventListener('keydown', onKeydown, true);
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      // Nothing to save; this prevents accidental webview reload shortcuts.
-      e.preventDefault();
-    };
     return () => {
       window.removeEventListener('keydown', onKeydown, true);
     };

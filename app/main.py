@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import traceback
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -34,7 +35,7 @@ from hublite import auth, gitops, state  # noqa: E402
 from hublite.gitops import GitError  # noqa: E402
 from hublite.github import ApiError, GitHub  # noqa: E402
 
-VERSION = "0.1.0"
+VERSION = "0.2.0-alpha.1"
 DEBUG = os.environ.get("HUBLITE_DEBUG", "") not in {"", "0"}
 github = GitHub()
 
@@ -83,6 +84,12 @@ def clear_token() -> dict[str, Any]:
     return bootstrap()
 
 
+def reload_token() -> dict[str, Any]:
+    auth.reload_token()
+    github.clear_cache()
+    return bootstrap()
+
+
 def home_load() -> dict[str, Any]:
     data = github.home()
     for repo in data.get("recent_repos") or []:
@@ -106,8 +113,11 @@ def home_load() -> dict[str, Any]:
 def repo_view(owner: str, repo: str) -> dict[str, Any]:
     meta = github.repo(owner, repo)
     state.remember_repo(meta)
-    branches = github.branches(owner, repo)
-    readme = github.readme(owner, repo, meta["default_branch"])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        branches_f = pool.submit(github.branches, owner, repo)
+        readme_f = pool.submit(github.readme, owner, repo, meta["default_branch"])
+        branches = branches_f.result()
+        readme = readme_f.result()
     return {"repo": meta, "branches": branches, "readme": readme}
 
 
@@ -175,22 +185,24 @@ METHODS = {
     "dialog.pick_folder": lambda p: pick_folder(str(p.get("title") or "Choose a folder")),
     "auth.set_token": lambda p: set_token(str(p.get("token") or "")),
     "auth.clear_token": lambda p: clear_token(),
+    "auth.reload_token": lambda p: reload_token(),
     "home.load": lambda p: home_load(),
     "repo.view": lambda p: repo_view(*_repo_args(p)),
     "repo.contents": lambda p: github.contents(*_repo_args(p), str(p.get("path") or ""), p.get("ref") or None),
     "repo.branches": lambda p: github.branches(*_repo_args(p)),
     "repos.mine": lambda p: github.my_repos(),
     "repos.search": lambda p: github.search_repos(str(p.get("q") or "")),
-    "issues.list": lambda p: github.list_issues(*_repo_args(p), str(p.get("state") or "open")),
+    "issues.list": lambda p: github.list_issues(*_repo_args(p), str(p.get("state") or "open"), int(p.get("page") or 1)),
     "issue.get": lambda p: github.get_issue(*_repo_args(p), int(p.get("number") or 0)),
     "issue.create": lambda p: github.create_issue(*_repo_args(p), str(p.get("title") or ""), str(p.get("body") or "")),
     "issue.comment": lambda p: github.comment_issue(*_repo_args(p), int(p.get("number") or 0), str(p.get("body") or "")),
     "issue.set_state": lambda p: github.set_issue_state(*_repo_args(p), int(p.get("number") or 0), str(p.get("state") or "open")),
-    "pulls.list": lambda p: github.list_pulls(*_repo_args(p), str(p.get("filter") or "open")),
+    "pulls.list": lambda p: github.list_pulls(*_repo_args(p), str(p.get("filter") or "open"), int(p.get("page") or 1)),
     "pull.get": lambda p: github.get_pull(*_repo_args(p), int(p.get("number") or 0)),
     "pull.comment": lambda p: github.comment_pull(*_repo_args(p), int(p.get("number") or 0), str(p.get("body") or "")),
     "pull.review": lambda p: github.submit_review(*_repo_args(p), int(p.get("number") or 0), str(p.get("event") or ""), str(p.get("body") or "")),
     "pull.merge": lambda p: github.merge_pull(*_repo_args(p), int(p.get("number") or 0), str(p.get("method") or "merge"), bool(p.get("delete_branch"))),
+    "pull.set_state": lambda p: github.set_pull_state(*_repo_args(p), int(p.get("number") or 0), str(p.get("state") or "open")),
     "pull.create": lambda p: github.create_pull(
         *_repo_args(p),
         str(p.get("title") or ""),
@@ -219,6 +231,12 @@ METHODS = {
     "git.pull": lambda p: gitops.pull(str(p.get("path") or "")),
     "git.push": lambda p: gitops.push(str(p.get("path") or "")),
     "git.checkout_pr": lambda p: gitops.checkout_pr(str(p.get("path") or ""), int(p.get("number") or 0)),
+    "git.log": lambda p: gitops.log(str(p.get("path") or ""), int(p.get("limit") or 40), int(p.get("skip") or 0)),
+    "git.show_commit": lambda p: gitops.show_commit(str(p.get("path") or ""), str(p.get("sha") or "")),
+    "git.delete_branch": lambda p: gitops.delete_branch(str(p.get("path") or ""), str(p.get("name") or ""), bool(p.get("force"))),
+    "git.stash_list": lambda p: gitops.stash_list(str(p.get("path") or "")),
+    "git.stash_push": lambda p: gitops.stash_push(str(p.get("path") or ""), str(p.get("message") or "")),
+    "git.stash_pop": lambda p: gitops.stash_pop(str(p.get("path") or ""), str(p.get("ref") or "stash@{0}")),
 }
 
 SYNC_METHODS = {"dialog.pick_folder"}
@@ -266,6 +284,8 @@ host_ref: list["Host | None"] = [None]
 class Host:
     def __init__(self, app: Gtk.Application, base_url: str) -> None:
         self.base_url = base_url
+        self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="hublite-rpc")
+        self._closed = False
         self.win = Gtk.ApplicationWindow(application=app)
         window_ref[0] = self.win
         self.win.set_title("HubLite")
@@ -352,7 +372,8 @@ class Host:
             result = call_method(method, params)
             self._deliver(msg_id, result)
         else:
-            threading.Thread(target=self._worker, args=(msg_id, method, params), daemon=True).start()
+            if not self._closed:
+                self._pool.submit(self._worker, msg_id, method, params)
 
     def _worker(self, msg_id: Any, method: str, params: dict[str, Any]) -> None:
         if DEBUG:
@@ -365,7 +386,13 @@ class Host:
                 log("failed", method, str((result.get("error") or {}).get("message", ""))[:200])
         GLib.idle_add(self._deliver, msg_id, result)
 
+    def shutdown(self) -> None:
+        self._closed = True
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
     def _deliver(self, msg_id: Any, result: dict[str, Any]) -> bool:
+        if self._closed:
+            return False
         try:
             ok = "true" if result.get("ok") else "false"
             payload = json.dumps(result.get("data") if result.get("ok") else result.get("error"), ensure_ascii=True, default=str)
@@ -391,6 +418,8 @@ def main() -> None:
     app.connect("activate", on_activate)
 
     def on_shutdown(*_args: Any) -> None:
+        if host_ref[0] is not None:
+            host_ref[0].shutdown()
         if server:
             server.shutdown()
 

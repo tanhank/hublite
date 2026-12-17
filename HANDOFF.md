@@ -173,6 +173,15 @@ Pick vertical slices and ship each with tests + smoke coverage:
 
 ## Progress log
 
+- **Alpha pass (v0.2.0-alpha.1)**:
+  - Fixed optional `keyring` import in `auth.py` + added `auth.reload_token` so "Re-read gh auth" works in a single call.
+  - Replaced per-call `threading.Thread` spawning in `app/main.py` with a bounded `ThreadPoolExecutor(max_workers=8)` + clean shutdown, activating real HTTP keep-alive connection pooling (`HTTPAdapter`) in `github.py`.
+  - Added in-flight GET request coalescing and parallelized `repo_view`, `get_issue`, and `get_pull` (files, comments, reviews, commits, checks).
+  - Added local commit history (`git.log` + `git.show_commit`), branch deletion (`git.delete_branch`), and stash (`git.stash_list`/`push`/`pop`) with History view + Stash/Pop controls in `ChangesPanel.svelte`, and fixed `push()` lock scope.
+  - Added PR Commits tab and Close/Reopen PR button in `PullDetail.svelte`, fixed closed-unmerged PR icon bug in `PullsPanel.svelte`, added "Load more" pagination in `IssuesPanel.svelte` and `PullsPanel.svelte`, and cleaned dead code/unused imports in `App.svelte` and `LocalView.svelte`.
+  - Added relocatable `install.sh` and `@INSTALL_DIR@` template in `packaging/dev.hublite.app.desktop`, plus `npm` fallback and `--test` flag in `run.sh`.
+  - Expanded backend unit test suite to 46 passing tests (`python3 -m unittest discover -s tests -v`).
+
 - Foundation pass done: `tests/` unit suite (42 tests), diff reconstruction with no-newline/CRLF support, `status -z` parsing, cached `validate_path`, atomic locked `state.py`, ETag cache + retries + parallel `home()` + `HUBLITE_API_BASE`, single startup bootstrap, stale-load guards in Home, and hunk/line stage/unstage + file discard with UI and smoke coverage (30 passed, 0 failed).
 - Measurements (home visible, warm network): before 2.36 s / 372,790 B bundle; after 2.60–3.20 s / 379,211 B (network timing varies by run). Python host RSS ~229 MB → ~234 MB; total process tree ~535 MB → ~545 MB.
 

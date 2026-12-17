@@ -66,7 +66,7 @@ function initialTheme(): 'dark' | 'light' {
 export const app = $state<AppState>({
   ready: false,
   bootError: null,
-  version: '0.1.0',
+  version: '0.2.0-alpha.1',
   user: null,
   hasToken: false,
   tokenSource: 'none',

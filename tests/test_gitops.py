@@ -240,5 +240,45 @@ class BranchSyncTests(RepoCase):
         self.assertEqual(info2["full_name"], "acme/widget")
 
 
+    def test_log_and_show_commit(self):
+        (self.tmp / "a.txt").write_text("one\nTWO\nthree\n")
+        git(self.tmp, "commit", "-qam", "second commit")
+        (self.tmp / "c.txt").write_text("hello\n")
+        git(self.tmp, "add", "c.txt")
+        git(self.tmp, "commit", "-qm", "third commit")
+        page1 = gitops.log(self.repo_path(), limit=2, skip=0)
+        self.assertEqual(len(page1["commits"]), 2)
+        self.assertTrue(page1["has_more"])
+        self.assertEqual(page1["commits"][0]["subject"], "third commit")
+        page2 = gitops.log(self.repo_path(), limit=2, skip=2)
+        self.assertEqual(len(page2["commits"]), 1)
+        self.assertFalse(page2["has_more"])
+        detail = gitops.show_commit(self.repo_path(), page1["commits"][0]["sha"])
+        self.assertEqual(detail["commit"]["subject"], "third commit")
+        self.assertEqual(len(detail["files"]), 1)
+        self.assertEqual(detail["files"][0]["filename"], "c.txt")
+        self.assertEqual(detail["files"][0]["status"], "added")
+        with self.assertRaises(gitops.GitError):
+            gitops.show_commit(self.repo_path(), "--bad-flag")
+
+    def test_delete_branch_and_stash(self):
+        gitops.create_branch(self.repo_path(), "temp-branch")
+        gitops.switch_branch(self.repo_path(), "main")
+        gitops.delete_branch(self.repo_path(), "temp-branch")
+        br = gitops.branches(self.repo_path())
+        self.assertNotIn("temp-branch", {b["name"] for b in br["branches"]})
+        (self.tmp / "a.txt").write_text("stashed edit\n")
+        st = gitops.stash_push(self.repo_path(), "wip test")
+        self.assertFalse(st["dirty"])
+        stashes = gitops.stash_list(self.repo_path())
+        self.assertEqual(len(stashes), 1)
+        self.assertIn("wip test", stashes[0]["message"])
+        st2 = gitops.stash_pop(self.repo_path(), stashes[0]["ref"])
+        self.assertTrue(st2["dirty"])
+        self.assertEqual((self.tmp / "a.txt").read_text(), "stashed edit\n")
+        with self.assertRaises(gitops.GitError):
+            gitops.stash_pop(self.repo_path(), "--invalid")
+
+
 if __name__ == "__main__":
     unittest.main()

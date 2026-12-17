@@ -8,15 +8,20 @@ rebuild=0
 if [[ "${1:-}" == "--build" ]]; then
   rebuild=1
   shift
+elif [[ "${1:-}" == "--test" ]]; then
+  exec python3 -m unittest discover -s tests -v
 fi
 
 if [[ ! -f ui/dist/index.html || "$rebuild" == "1" || "${HUBLITE_REBUILD:-0}" == "1" ]]; then
-  if ! command -v bun >/dev/null 2>&1; then
-    echo "HubLite: bun is required to build the UI (https://bun.sh)." >&2
+  echo "HubLite: building UI…" >&2
+  if command -v bun >/dev/null 2>&1; then
+    (cd ui && ([ -d node_modules ] || bun install) && bun run build)
+  elif command -v npm >/dev/null 2>&1; then
+    (cd ui && ([ -d node_modules ] || npm install) && npm run build)
+  else
+    echo "HubLite: bun (https://bun.sh) or npm is required to build the UI." >&2
     exit 1
   fi
-  echo "HubLite: building UI…" >&2
-  (cd ui && bun run build)
 fi
 
 exec python3 app/main.py "$@"

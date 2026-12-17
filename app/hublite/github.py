@@ -16,12 +16,13 @@ from typing import Any
 from urllib.parse import quote
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from . import auth
 from .diffparse import parse_hunks, stats
 
 API = "https://api.github.com"
-UA = "HubLite/0.1"
+UA = "HubLite/0.2.0-alpha.1"
 _CACHE_MAX_ENTRIES = 300
 _CACHE_MAX_BYTES = 8_000_000
 _RETRY_BASE = 0.2
@@ -42,6 +43,10 @@ class ApiError(Exception):
 _cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _cache_lock = threading.Lock()
 _cache_bytes = 0
+
+# In-flight GET coalescing: key -> {"event": Event, "value": Any, "error": Exception | None}
+_inflight: dict[str, dict[str, Any]] = {}
+_inflight_lock = threading.Lock()
 
 
 def _estimate_size(value: Any) -> int:
@@ -136,10 +141,13 @@ class GitHub:
         self._local = threading.local()
 
     def _session(self) -> requests.Session:
-        # requests.Session is not safe to share across threads; keep one per thread.
+        # requests.Session is not safe to share across threads; keep one per pooled worker thread.
         session = getattr(self._local, "session", None)
         if session is None:
             session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+            session.mount("https://", adapter)
+            session.mount("http://", adapter)
             session.headers.update({
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
@@ -172,7 +180,11 @@ class GitHub:
                 time.sleep(_RETRY_BASE * (2 ** attempt))
                 continue
             return resp
-        raise ApiError(f"Couldn't reach GitHub. Check your connection. ({last_exc.__class__.__name__ if last_exc else 'Error'})", None, "network") from last_exc
+        raise ApiError(
+            f"Couldn't reach GitHub. Check your connection. ({last_exc.__class__.__name__ if last_exc else 'Error'})",
+            None,
+            "network",
+        ) from last_exc
 
     def validate_token(self, token: str) -> dict[str, Any]:
         url = self.base_url + "/user"
@@ -200,29 +212,61 @@ class GitHub:
         token = auth.get_token()
         if need_auth and not token:
             raise ApiError("Sign in with GitHub to do that. Add a token in Settings or log in with `gh auth login`.", None, "auth")
-        key = f"{method} {path} {sorted((params or {}).items())} {bool(token)}"
+        key = f"{self.base_url} {method} {path} {sorted((params or {}).items())} {bool(token)}"
         cached = _cache_lookup(key) if method == "GET" and ttl > 0 else None
         if cached is not None and cached["expires"] > time.time():
             return cached["value"]
-        headers: dict[str, str] = {}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        if cached is not None and cached.get("etag"):
-            headers["If-None-Match"] = cached["etag"]
-        url = path if path.startswith(("https://", "http://")) else self.base_url + path
-        resp = self._send(method, url, params, json, headers, timeout)
-        if resp.status_code == 304 and cached is not None:
-            _cache_put(key, cached["value"], ttl, cached.get("etag"))
-            return cached["value"]
-        if resp.status_code >= 400:
-            raise _error_from_response(resp)
-        data = None if resp.status_code == 204 or not resp.content else resp.json()
-        if method == "GET":
-            _cache_put(key, data, ttl, resp.headers.get("etag"))
-        else:
-            # Any write can change lists, issue/PR state, comments, reviews, etc.
-            clear_cache()
-        return data
+
+        # Coalesce concurrent identical cacheable GETs so we only hit GitHub once.
+        flight: dict[str, Any] | None = None
+        is_owner = False
+        if method == "GET" and ttl > 0:
+            with _inflight_lock:
+                existing = _inflight.get(key)
+                if existing is not None:
+                    flight = existing
+                else:
+                    flight = {"event": threading.Event(), "value": None, "error": None}
+                    _inflight[key] = flight
+                    is_owner = True
+            if not is_owner and flight is not None:
+                flight["event"].wait(timeout=timeout + 5)
+                if flight["error"] is not None:
+                    raise flight["error"]
+                return flight["value"]
+
+        try:
+            headers: dict[str, str] = {}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            if cached is not None and cached.get("etag"):
+                headers["If-None-Match"] = cached["etag"]
+            url = path if path.startswith(("https://", "http://")) else self.base_url + path
+            resp = self._send(method, url, params, json, headers, timeout)
+            if resp.status_code == 304 and cached is not None:
+                _cache_put(key, cached["value"], ttl, cached.get("etag"))
+                data = cached["value"]
+            elif resp.status_code >= 400:
+                raise _error_from_response(resp)
+            else:
+                data = None if resp.status_code == 204 or not resp.content else resp.json()
+                if method == "GET":
+                    _cache_put(key, data, ttl, resp.headers.get("etag"))
+                else:
+                    # Any write can change lists, issue/PR state, comments, reviews, etc.
+                    clear_cache()
+            if is_owner and flight is not None:
+                flight["value"] = data
+            return data
+        except Exception as exc:
+            if is_owner and flight is not None:
+                flight["error"] = exc
+            raise
+        finally:
+            if is_owner and flight is not None:
+                with _inflight_lock:
+                    _inflight.pop(key, None)
+                flight["event"].set()
 
     def get(self, path: str, params: dict[str, Any] | None = None, *, need_auth: bool = False, ttl: float = 0) -> Any:
         return self.request("GET", path, params=params, need_auth=need_auth, ttl=ttl)
@@ -402,8 +446,9 @@ class GitHub:
     def repo(self, owner: str, repo: str) -> dict[str, Any]:
         return self._repo(self.get(f"/repos/{owner}/{repo}", ttl=30))
 
-    def branches(self, owner: str, repo: str) -> list[str]:
-        data = self.get(f"/repos/{owner}/{repo}/branches", {"per_page": 100}, ttl=30)
+    def branches(self, owner: str, repo: str, page: int = 1) -> list[str]:
+        page = max(1, int(page))
+        data = self.get(f"/repos/{owner}/{repo}/branches", {"per_page": 100, "page": page}, ttl=30)
         return [b["name"] for b in data]
 
     def readme(self, owner: str, repo: str, ref: str | None = None) -> dict[str, Any] | None:
@@ -462,7 +507,16 @@ class GitHub:
             out["too_large"] = True
             return out
         if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif"} and size < 800_000:
-            mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp", ".ico": "image/x-icon", ".avif": "image/avif"}[ext]
+            mime = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".gif": "image/gif",
+                ".webp": "image/webp",
+                ".bmp": "image/bmp",
+                ".ico": "image/x-icon",
+                ".avif": "image/avif",
+            }[ext]
             out["is_image"] = True
             out["data_url"] = f"data:{mime};base64,{base64.b64encode(raw).decode()}"
             return out
@@ -473,16 +527,31 @@ class GitHub:
         return out
 
     # ---------------------------------------------------------------- issues
-    def list_issues(self, owner: str, repo: str, state: str = "open") -> list[dict[str, Any]]:
+    def list_issues(self, owner: str, repo: str, state: str = "open", page: int = 1, per_page: int = 50) -> list[dict[str, Any]]:
         state = "closed" if state == "closed" else "open"
-        data = self.get(f"/repos/{owner}/{repo}/issues", {"state": state, "per_page": 50, "sort": "updated", "direction": "desc"}, ttl=20)
+        page = max(1, int(page))
+        per_page = max(1, min(100, int(per_page)))
+        data = self.get(
+            f"/repos/{owner}/{repo}/issues",
+            {"state": state, "per_page": per_page, "page": page, "sort": "updated", "direction": "desc"},
+            ttl=20,
+        )
         return [self._issue(i) for i in data if not i.get("pull_request")]
 
     def get_issue(self, owner: str, repo: str, number: int) -> dict[str, Any]:
-        issue = self._issue(self.get(f"/repos/{owner}/{repo}/issues/{number}", ttl=15))
-        comments = self.get(f"/repos/{owner}/{repo}/issues/{number}/comments", {"per_page": 100}, ttl=15)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            issue_f = pool.submit(self.get, f"/repos/{owner}/{repo}/issues/{number}", ttl=15)
+            comments_f = pool.submit(self.get, f"/repos/{owner}/{repo}/issues/{number}/comments", {"per_page": 100}, ttl=15)
+            issue = self._issue(issue_f.result())
+            comments = comments_f.result()
         issue["comments_list"] = [
-            {"id": c.get("id"), "user": self._user(c.get("user")), "body": c.get("body") or "", "created_at": c.get("created_at"), "html_url": c.get("html_url")}
+            {
+                "id": c.get("id"),
+                "user": self._user(c.get("user")),
+                "body": c.get("body") or "",
+                "created_at": c.get("created_at"),
+                "html_url": c.get("html_url"),
+            }
             for c in comments
         ]
         return issue
@@ -499,7 +568,13 @@ class GitHub:
         if not body:
             raise ApiError("Write a comment first.", None, "validation")
         c = self.request("POST", f"/repos/{owner}/{repo}/issues/{number}/comments", json={"body": body}, need_auth=True)
-        return {"id": c.get("id"), "user": self._user(c.get("user")), "body": c.get("body") or "", "created_at": c.get("created_at"), "html_url": c.get("html_url")}
+        return {
+            "id": c.get("id"),
+            "user": self._user(c.get("user")),
+            "body": c.get("body") or "",
+            "created_at": c.get("created_at"),
+            "html_url": c.get("html_url"),
+        }
 
     def set_issue_state(self, owner: str, repo: str, number: int, state: str) -> dict[str, Any]:
         state = "closed" if state == "closed" else "open"
@@ -510,9 +585,15 @@ class GitHub:
         return self._issue(data)
 
     # ---------------------------------------------------------------- pulls
-    def list_pulls(self, owner: str, repo: str, filter: str = "open") -> list[dict[str, Any]]:
+    def list_pulls(self, owner: str, repo: str, filter: str = "open", page: int = 1, per_page: int = 50) -> list[dict[str, Any]]:
         state = "open" if filter == "open" else "closed"
-        data = self.get(f"/repos/{owner}/{repo}/pulls", {"state": state, "per_page": 50, "sort": "updated", "direction": "desc"}, ttl=20)
+        page = max(1, int(page))
+        per_page = max(1, min(100, int(per_page)))
+        data = self.get(
+            f"/repos/{owner}/{repo}/pulls",
+            {"state": state, "per_page": per_page, "page": page, "sort": "updated", "direction": "desc"},
+            ttl=20,
+        )
         pulls = [self._pull(p) for p in data]
         if filter == "merged":
             pulls = [p for p in pulls if p["merged"]]
@@ -542,10 +623,45 @@ class GitHub:
             ],
         }
 
+    def _pull_commits(self, owner: str, repo: str, number: int) -> list[dict[str, Any]]:
+        try:
+            raw = self.get(f"/repos/{owner}/{repo}/pulls/{number}/commits", {"per_page": 100}, ttl=20)
+        except ApiError:
+            return []
+        out = []
+        for c in raw or []:
+            commit = c.get("commit") or {}
+            author_info = commit.get("author") or {}
+            msg = (commit.get("message") or "").strip()
+            subject = msg.splitlines()[0] if msg else ""
+            sha = c.get("sha") or ""
+            out.append({
+                "sha": sha,
+                "short_sha": sha[:7],
+                "subject": subject,
+                "author_name": author_info.get("name") or (c.get("author") or {}).get("login") or "unknown",
+                "author": self._user(c.get("author")),
+                "date": author_info.get("date"),
+                "html_url": c.get("html_url"),
+            })
+        return out
+
     def get_pull(self, owner: str, repo: str, number: int) -> dict[str, Any]:
         raw = self.get(f"/repos/{owner}/{repo}/pulls/{number}", ttl=12)
         pull = self._pull(raw)
-        files_raw = self.get(f"/repos/{owner}/{repo}/pulls/{number}/files", {"per_page": 100}, ttl=20)
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            files_f = pool.submit(self.get, f"/repos/{owner}/{repo}/pulls/{number}/files", {"per_page": 100}, ttl=20)
+            comments_f = pool.submit(self.get, f"/repos/{owner}/{repo}/issues/{number}/comments", {"per_page": 100}, ttl=15)
+            reviews_f = pool.submit(self.get, f"/repos/{owner}/{repo}/pulls/{number}/reviews", {"per_page": 100}, ttl=15)
+            commits_f = pool.submit(self._pull_commits, owner, repo, number)
+            checks_f = pool.submit(self._checks, owner, repo, pull["head"]["sha"])
+
+            files_raw = files_f.result()
+            comments_raw = comments_f.result()
+            reviews_raw = reviews_f.result()
+            commits = commits_f.result()
+            checks = checks_f.result()
+
         files = []
         for f in files_raw:
             patch = f.get("patch") or ""
@@ -562,28 +678,53 @@ class GitHub:
                 "binary": not patch and (f.get("changes", 0) > 0),
                 "patch_missing": not patch and f.get("status") not in {"renamed", "removed"} and f.get("changes", 0) == 0,
             })
-        comments_raw = self.get(f"/repos/{owner}/{repo}/issues/{number}/comments", {"per_page": 100}, ttl=15)
         comments = [
-            {"id": c.get("id"), "user": self._user(c.get("user")), "body": c.get("body") or "", "created_at": c.get("created_at"), "html_url": c.get("html_url"), "kind": "comment"}
+            {
+                "id": c.get("id"),
+                "user": self._user(c.get("user")),
+                "body": c.get("body") or "",
+                "created_at": c.get("created_at"),
+                "html_url": c.get("html_url"),
+                "kind": "comment",
+            }
             for c in comments_raw
         ]
-        reviews_raw = self.get(f"/repos/{owner}/{repo}/pulls/{number}/reviews", {"per_page": 100}, ttl=15)
         reviews = [
-            {"id": r.get("id"), "user": self._user(r.get("user")), "body": r.get("body") or "", "state": r.get("state"), "submitted_at": r.get("submitted_at"), "html_url": r.get("html_url"), "kind": "review"}
-            for r in reviews_raw if r.get("state") != "PENDING" and (r.get("body") or r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
+            {
+                "id": r.get("id"),
+                "user": self._user(r.get("user")),
+                "body": r.get("body") or "",
+                "state": r.get("state"),
+                "submitted_at": r.get("submitted_at"),
+                "html_url": r.get("html_url"),
+                "kind": "review",
+            }
+            for r in reviews_raw
+            if r.get("state") != "PENDING" and (r.get("body") or r.get("state") in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
         ]
         return {
             "pull": pull,
             "files": files,
             "comments": comments,
             "reviews": reviews,
-            "checks": self._checks(owner, repo, pull["head"]["sha"]),
+            "commits": commits,
+            "checks": checks,
         }
 
     def create_pull(self, owner: str, repo: str, title: str, head: str, base: str, body: str = "", draft: bool = False) -> dict[str, Any]:
         if not title.strip():
             raise ApiError("Pull request title can't be empty.", None, "validation")
-        data = self.request("POST", f"/repos/{owner}/{repo}/pulls", json={"title": title.strip(), "head": head, "base": base, "body": body, "draft": bool(draft)}, need_auth=True)
+        data = self.request(
+            "POST",
+            f"/repos/{owner}/{repo}/pulls",
+            json={"title": title.strip(), "head": head, "base": base, "body": body, "draft": bool(draft)},
+            need_auth=True,
+        )
+        return self._pull(data)
+
+    def set_pull_state(self, owner: str, repo: str, number: int, state: str) -> dict[str, Any]:
+        state = "closed" if state == "closed" else "open"
+        data = self.request("PATCH", f"/repos/{owner}/{repo}/pulls/{number}", json={"state": state}, need_auth=True)
         return self._pull(data)
 
     def comment_pull(self, owner: str, repo: str, number: int, body: str) -> dict[str, Any]:
@@ -619,11 +760,21 @@ class GitHub:
                 branch_deleted = True
             except ApiError:
                 branch_deleted = False
-        return {"merged": bool(data.get("merged")), "message": data.get("message", "Pull request merged."), "sha": data.get("sha"), "branch_deleted": branch_deleted}
+        return {
+            "merged": bool(data.get("merged")),
+            "message": data.get("message", "Pull request merged."),
+            "sha": data.get("sha"),
+            "branch_deleted": branch_deleted,
+        }
 
     # ---------------------------------------------------------------- discovery
     def my_repos(self) -> list[dict[str, Any]]:
-        data = self.get("/user/repos", {"per_page": 100, "sort": "pushed", "direction": "desc", "affiliation": "owner,collaborator,organization_member"}, need_auth=True, ttl=60)
+        data = self.get(
+            "/user/repos",
+            {"per_page": 100, "sort": "pushed", "direction": "desc", "affiliation": "owner,collaborator,organization_member"},
+            need_auth=True,
+            ttl=60,
+        )
         return [self._repo(r) for r in data]
 
     def search_repos(self, q: str, limit: int = 12) -> list[dict[str, Any]]:

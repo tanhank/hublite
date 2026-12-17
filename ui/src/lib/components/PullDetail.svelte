@@ -32,7 +32,8 @@
   let data = $state<PullDetailData | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
-  let tab = $state<'conversation' | 'files'>('conversation');
+  let tab = $state<'conversation' | 'commits' | 'files'>('conversation');
+  let stateBusy = $state(false);
   let req = 0;
   let baseUrl = $derived(`https://github.com/${owner}/${repo}/`);
 
@@ -201,6 +202,22 @@
     }
   }
 
+  async function togglePullState() {
+    if (!pull || pull.merged || stateBusy) return;
+    const nextState = pull.state === 'open' ? 'closed' : 'open';
+    stateBusy = true;
+    try {
+      await call('pull.set_state', { owner, repo, number, state: nextState });
+      toast(nextState === 'closed' ? `Closed pull request #${number}.` : `Reopened pull request #${number}.`, 'success');
+      await load(true);
+      notifyPullsChanged();
+    } catch (err) {
+      toast(errText(err), 'error');
+    } finally {
+      stateBusy = false;
+    }
+  }
+
   function toggleViewed(name: string) {
     const next = new Set(viewed);
     if (next.has(name)) next.delete(name);
@@ -270,6 +287,12 @@
             Checkout locally
           </button>
         {/if}
+        {#if !pull.merged}
+          <button class="btn btn-sm" onclick={togglePullState} disabled={stateBusy}>
+            {#if stateBusy}<span class="spinner" style="width:12px;height:12px;border-width:2px"></span>{:else if pull.state === 'open'}<GitPullRequestClosed size={13} />{:else}<GitPullRequest size={13} />{/if}
+            {pull.state === 'open' ? 'Close pull request' : 'Reopen pull request'}
+          </button>
+        {/if}
         {#if pull.html_url}
           <button class="btn btn-sm" onclick={() => openExternal(pull!.html_url!)}><ExternalLink size={13} /> Open on GitHub</button>
         {/if}
@@ -279,6 +302,9 @@
     <div class="tabs pr-tabs">
       <button class="tab" class:active={tab === 'conversation'} onclick={() => (tab = 'conversation')}>
         <MessageSquare size={15} /> Conversation <span class="count">{timeline.length}</span>
+      </button>
+      <button class="tab" class:active={tab === 'commits'} onclick={() => (tab = 'commits')}>
+        <GitCommitHorizontal size={15} /> Commits <span class="count">{data.commits?.length ?? pull.commits}</span>
       </button>
       <button class="tab" class:active={tab === 'files'} onclick={() => (tab = 'files')}>
         <FileText size={15} /> Files changed <span class="count">{data.files.length}</span>
@@ -433,6 +459,32 @@
           </div>
         </aside>
       </div>
+    {:else if tab === 'commits'}
+      <div class="card list mt-16 commits-list">
+        {#if !data.commits || data.commits.length === 0}
+          <div class="empty">
+            <div class="empty-icon"><GitCommitHorizontal size={20} /></div>
+            <div class="semibold">No commits listed</div>
+          </div>
+        {:else}
+          {#each data.commits as c (c.sha)}
+            <div class="commit-row">
+              <Avatar user={c.author} login={c.author_name} size={22} />
+              <div class="grow min-w-0">
+                <div class="commit-subject truncate" title={c.subject}>{c.subject}</div>
+                <div class="muted tiny">
+                  <strong>{c.author?.login || c.author_name}</strong>
+                  {#if c.date} · committed {timeAgo(c.date)}{/if}
+                </div>
+              </div>
+              <span class="commit-sha mono">{c.short_sha}</span>
+              {#if c.html_url}
+                <button class="btn btn-ghost btn-sm btn-icon" title="Open commit on GitHub" onclick={() => openExternal(c.html_url!)}><ExternalLink size={13} /></button>
+              {/if}
+            </div>
+          {/each}
+        {/if}
+      </div>
     {:else}
       {#if data.files.length === 0}
         <div class="card empty mt-16"><div class="empty-icon"><FileText size={20} /></div><div class="semibold">No files changed</div></div>
@@ -568,4 +620,10 @@
     .files-layout { grid-template-columns: minmax(0, 1fr); }
     .file-nav { position: static; max-height: 220px; }
   }
+  .commits-list { overflow: hidden; }
+  .commit-row { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--border-muted); }
+  .commit-row:last-child { border-bottom: none; }
+  .commit-subject { font-size: 13.5px; font-weight: 500; color: var(--text); }
+  .commit-sha { font-family: var(--mono); font-size: 12px; color: var(--muted); background: var(--code-bg); padding: 2px 7px; border-radius: 5px; flex: 0 0 auto; }
+  .min-w-0 { min-width: 0; }
 </style>

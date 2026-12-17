@@ -252,12 +252,61 @@ export interface ChecksSummary {
   runs: CheckRun[];
 }
 
+export interface PRCommit {
+  sha: string;
+  short_sha: string;
+  subject: string;
+  author_name: string;
+  author: GhUser | null;
+  date?: string | null;
+  html_url?: string | null;
+}
+
 export interface PullDetailData {
   pull: PullSummary;
   files: PRFile[];
   comments: Comment[];
   reviews: Comment[];
+  commits?: PRCommit[];
   checks: ChecksSummary | null;
+}
+
+export interface LocalCommit {
+  sha: string;
+  short_sha: string;
+  author: string;
+  email: string;
+  date: string;
+  refs: string[];
+  subject: string;
+  body: string;
+}
+
+export interface CommitLogData {
+  commits: LocalCommit[];
+  has_more: boolean;
+}
+
+export interface CommitFile {
+  filename: string;
+  previous_filename?: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  hunks: Hunk[];
+  binary: boolean;
+}
+
+export interface CommitDetailData {
+  commit: LocalCommit;
+  files: CommitFile[];
+  truncated: boolean;
+}
+
+export interface StashEntry {
+  ref: string;
+  date: string;
+  message: string;
 }
 
 export interface StatusFile {

@@ -91,6 +91,26 @@ def make_server():
                 return self._send(404, {"message": "Not Found"})
             if path == "/invalid":
                 return self._send(422, {"message": "Validation Failed", "errors": [{"message": "title is too long"}]})
+            if path == "/slow":
+                time.sleep(0.12)
+                return self._send(200, {"coalesced": True})
+            if path == "/repos/acme/widget/pulls/7":
+                return self._send(200, {
+                    "number": 7, "title": "Add alpha", "state": "open", "user": {"login": "tester"},
+                    "labels": [], "body": "desc", "commits": 1, "additions": 2, "deletions": 1, "changed_files": 1,
+                    "head": {"ref": "feat", "sha": "abc1234", "label": "acme:feat"},
+                    "base": {"ref": "main", "sha": "def5678", "label": "acme:main"},
+                })
+            if path == "/repos/acme/widget/pulls/7/files":
+                return self._send(200, [{"filename": "a.txt", "status": "modified", "additions": 2, "deletions": 1, "changes": 3, "patch": "@@ -1 +1,2 @@\n-old\n+new\n+more"}])
+            if path == "/repos/acme/widget/issues/7/comments":
+                return self._send(200, [{"id": 1, "user": {"login": "u"}, "body": "lgtm", "created_at": "2026-01-01T00:00:00Z"}])
+            if path == "/repos/acme/widget/pulls/7/reviews":
+                return self._send(200, [{"id": 2, "user": {"login": "r"}, "body": "nice", "state": "APPROVED", "submitted_at": "2026-01-01T00:01:00Z"}])
+            if path == "/repos/acme/widget/pulls/7/commits":
+                return self._send(200, [{"sha": "abc1234567890", "commit": {"message": "feat: alpha\n\nbody", "author": {"name": "Tester", "date": "2026-01-01T00:00:00Z"}}, "author": {"login": "tester"}}])
+            if path == "/repos/acme/widget/commits/abc1234/check-runs":
+                return self._send(200, {"check_runs": [{"name": "ci", "status": "completed", "conclusion": "success"}]})
             return self._send(404, {"message": "unknown path"})
 
         def do_POST(self):
@@ -99,6 +119,19 @@ def make_server():
             state.requests.append(("POST", self.path, dict(self.headers)))
             if self.path == "/repos/acme/widget/issues":
                 return self._send(201, {"number": 9, "title": body.get("title"), "state": "open", "body": body.get("body"), "user": {"login": "tester"}, "labels": []})
+            return self._send(404, {"message": "not found"})
+
+        def do_PATCH(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            state.requests.append(("PATCH", self.path, dict(self.headers)))
+            if self.path == "/repos/acme/widget/pulls/7":
+                return self._send(200, {
+                    "number": 7, "title": "Add alpha", "state": body.get("state", "closed"),
+                    "user": {"login": "tester"}, "labels": [],
+                    "head": {"ref": "feat", "sha": "abc1234", "label": "acme:feat"},
+                    "base": {"ref": "main", "sha": "def5678", "label": "acme:main"},
+                })
             return self._send(404, {"message": "not found"})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -225,6 +258,27 @@ class GitHubTests(unittest.TestCase):
             auth._loaded = False
             auth._token = None
             auth._source = "none"
+
+
+    def test_concurrent_get_coalescing(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(self.gh.get, "/slow", None, ttl=30) for _ in range(4)]
+            results = [f.result() for f in futs]
+        self.assertEqual(results, [{"coalesced": True}] * 4)
+        hits = [r for r in self.state.requests if r[1] == "/slow"]
+        self.assertEqual(len(hits), 1)
+
+    def test_get_pull_parallel_and_set_state(self):
+        pr = self.gh.get_pull("acme", "widget", 7)
+        self.assertEqual(pr["pull"]["number"], 7)
+        self.assertEqual(len(pr["files"]), 1)
+        self.assertEqual(len(pr["commits"]), 1)
+        self.assertEqual(pr["commits"][0]["short_sha"], "abc1234")
+        self.assertEqual(pr["commits"][0]["subject"], "feat: alpha")
+        self.assertEqual(pr["checks"]["passed"], 1)
+        closed = self.gh.set_pull_state("acme", "widget", 7, "closed")
+        self.assertEqual(closed["state"], "closed")
 
 
 if __name__ == "__main__":

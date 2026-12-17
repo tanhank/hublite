@@ -319,7 +319,7 @@ def _safe_rel(file_path: str) -> str:
 
 
 # ------------------------------------------------------------------ diffs
-def _diff_paths(top: str, rel: str, staged: bool, untracked: bool) -> tuple[str | None, str | None, str]:
+def _diff_paths(top: str, rel: str, staged: bool, untracked: bool) -> str:
     base = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/"]
     if untracked:
         proc = _run([*base, "--no-index", "--", "/dev/null", rel], cwd=top, check=False)
@@ -569,13 +569,13 @@ def pull(path: str) -> dict[str, Any]:
 
 def push(path: str) -> dict[str, Any]:
     top = validate_path(path)
-    st = status(top)
-    if st["detached"] or not st["branch"]:
-        raise GitError("You're on a detached HEAD. Switch to a branch before pushing.")
-    args = ["push"] if st["upstream"] else ["push", "-u", "origin", st["branch"]]
     with _lock_for(top):
+        st = status(top)
+        if st["detached"] or not st["branch"]:
+            raise GitError("You're on a detached HEAD. Switch to a branch before pushing.")
+        args = ["push"] if st["upstream"] else ["push", "-u", "origin", st["branch"]]
         _run(args, cwd=top, need_auth=True, timeout=150)
-    return status(top)
+        return status(top)
 
 
 def checkout_pr(path: str, number: int, branch_hint: str | None = None) -> dict[str, Any]:
@@ -610,3 +610,146 @@ def clone(owner: str, repo: str, dest: str) -> dict[str, Any]:
     info = repo_info(str(target))
     info["status"] = status(str(target))
     return info
+
+
+# ------------------------------------------------------------------ history / branches / stash
+SHA_RE = re.compile(r"^[0-9a-fA-F]{4,40}$")
+STASH_RE = re.compile(r"^stash@\{\d+\}$")
+
+
+def _valid_sha(sha: str) -> str:
+    sha = (sha or "").strip()
+    if not SHA_RE.match(sha):
+        raise GitError("Invalid commit hash.")
+    return sha
+
+
+def log(path: str, limit: int = 40, skip: int = 0) -> dict[str, Any]:
+    top = validate_path(path)
+    limit = max(1, min(100, int(limit)))
+    skip = max(0, int(skip))
+    if not _has_head(top):
+        return {"commits": [], "has_more": False}
+    fmt = "%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s%x1f%b%x1e"
+    proc = _run(
+        ["log", f"--max-count={limit + 1}", f"--skip={skip}", f"--format={fmt}"],
+        cwd=top,
+    )
+    commits: list[dict[str, Any]] = []
+    for raw in proc.stdout.split("\x1e"):
+        raw = raw.strip("\r\n")
+        if not raw:
+            continue
+        parts = raw.split("\x1f")
+        if len(parts) < 8:
+            continue
+        refs = [r.strip() for r in parts[5].split(",") if r.strip()] if parts[5] else []
+        commits.append({
+            "sha": parts[0],
+            "short_sha": parts[1],
+            "author": parts[2],
+            "email": parts[3],
+            "date": parts[4],
+            "refs": refs,
+            "subject": parts[6],
+            "body": parts[7].strip(),
+        })
+    has_more = len(commits) > limit
+    return {"commits": commits[:limit], "has_more": has_more}
+
+
+def show_commit(path: str, sha: str) -> dict[str, Any]:
+    top = validate_path(path)
+    sha = _valid_sha(sha)
+    fmt = "%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s%x1f%b"
+    meta_proc = _run(["show", "-s", f"--format={fmt}", sha], cwd=top)
+    parts = meta_proc.stdout.strip("\r\n").split("\x1f")
+    if len(parts) < 8:
+        raise GitError("Could not read commit details.")
+    refs = [r.strip() for r in parts[5].split(",") if r.strip()] if parts[5] else []
+    commit_info = {
+        "sha": parts[0],
+        "short_sha": parts[1],
+        "author": parts[2],
+        "email": parts[3],
+        "date": parts[4],
+        "refs": refs,
+        "subject": parts[6],
+        "body": parts[7].strip(),
+    }
+    diff_proc = _run(
+        [
+            "-c", "core.quotePath=false",
+            "show", "--format=", "--patch", "--no-color", "--no-ext-diff",
+            "--unified=3", "--src-prefix=a/", "--dst-prefix=b/", sha,
+        ],
+        cwd=top,
+    )
+    raw_diff, truncated = truncate_diff(diff_proc.stdout, LARGE_DIFF_LIMIT)
+    files: list[dict[str, Any]] = []
+    chunks = re.split(r"(?=^diff --git )", raw_diff, flags=re.MULTILINE)
+    for chunk in chunks:
+        if not chunk.startswith("diff --git "):
+            continue
+        parsed = parse_git_diff(chunk)
+        filename = parsed["new_path"] or parsed["old_path"] or ""
+        if not filename:
+            continue
+        if parsed["old_path"] is None:
+            st_label = "added"
+        elif parsed["new_path"] is None:
+            st_label = "removed"
+        elif parsed["old_path"] != parsed["new_path"]:
+            st_label = "renamed"
+        else:
+            st_label = "modified"
+        files.append({
+            "filename": filename,
+            "previous_filename": parsed["old_path"] if st_label == "renamed" else None,
+            "status": st_label,
+            "additions": parsed["additions"],
+            "deletions": parsed["deletions"],
+            "hunks": parsed["hunks"],
+            "binary": parsed["binary"],
+        })
+    return {"commit": commit_info, "files": files, "truncated": truncated}
+
+
+def delete_branch(path: str, name: str, force: bool = False) -> dict[str, Any]:
+    top = validate_path(path)
+    name = _valid_branch(name)
+    with _lock_for(top):
+        _run(["branch", "-D" if force else "-d", name], cwd=top)
+        return status(top)
+
+
+def stash_list(path: str) -> list[dict[str, Any]]:
+    top = validate_path(path)
+    proc = _run(["stash", "list", "--format=%gd%x1f%aI%x1f%gs"], cwd=top)
+    items: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        parts = line.split("\x1f")
+        if len(parts) >= 3 and parts[0]:
+            items.append({"ref": parts[0], "date": parts[1], "message": parts[2]})
+    return items
+
+
+def stash_push(path: str, message: str = "") -> dict[str, Any]:
+    top = validate_path(path)
+    args = ["stash", "push", "--include-untracked"]
+    msg = (message or "").strip()
+    if msg:
+        args.extend(["-m", msg])
+    with _lock_for(top):
+        _run(args, cwd=top)
+        return status(top)
+
+
+def stash_pop(path: str, ref: str = "stash@{0}") -> dict[str, Any]:
+    top = validate_path(path)
+    ref = (ref or "stash@{0}").strip()
+    if not STASH_RE.match(ref):
+        raise GitError("Invalid stash reference.")
+    with _lock_for(top):
+        _run(["stash", "pop", ref], cwd=top)
+        return status(top)

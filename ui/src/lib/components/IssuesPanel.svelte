@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { CircleDot, CircleCheck, MessageSquare, Plus, CircleAlert, CircleSlash } from '@lucide/svelte';
   import { call, errText } from '../bridge';
-  import { app, setModal } from '../app.svelte';
+  import { setModal } from '../app.svelte';
   import { labelCss, timeAgo } from '../format';
   import type { IssueSummary } from '../types';
   import Avatar from './Avatar.svelte';
@@ -10,36 +10,55 @@
   let { owner, repo, onopen }: { owner: string; repo: string; onopen: (n: number) => void } = $props();
   let filter = $state<'open' | 'closed'>('open');
   let issues = $state<IssueSummary[]>([]);
+  let page = $state(1);
+  let hasMore = $state(false);
   let loading = $state(true);
+  let loadingMore = $state(false);
   let error = $state<string | null>(null);
   let req = 0;
 
-  async function load() {
+  async function load(append = false) {
     const id = ++req;
-    loading = true;
-    error = null;
+    const nextPage = append ? page + 1 : 1;
+    if (append) {
+      loadingMore = true;
+    } else {
+      loading = true;
+      error = null;
+    }
     try {
-      const rows = await call<IssueSummary[]>('issues.list', { owner, repo, state: filter });
-      if (id === req) issues = rows;
+      const rows = await call<IssueSummary[]>('issues.list', { owner, repo, state: filter, page: nextPage });
+      if (id !== req) return;
+      if (append) {
+        const seen = new Set(issues.map((i) => i.number));
+        issues = [...issues, ...rows.filter((r) => !seen.has(r.number))];
+      } else {
+        issues = rows;
+      }
+      page = nextPage;
+      hasMore = rows.length >= 25;
     } catch (err) {
       if (id === req) {
         error = errText(err);
-        issues = [];
+        if (!append) issues = [];
       }
     } finally {
-      if (id === req) loading = false;
+      if (id === req) {
+        loading = false;
+        loadingMore = false;
+      }
     }
   }
 
   $effect(() => {
     filter;
-    load();
+    load(false);
   });
 
   onMount(() => {
-    const refresh = () => load();
+    const refresh = () => load(false);
     const changed = () => {
-      if (filter === 'open') load();
+      if (filter === 'open') load(false);
     };
     window.addEventListener('hublite:refresh', refresh);
     window.addEventListener('hublite:issues-changed', changed);
@@ -67,7 +86,7 @@
   </div>
 
   {#if error}
-    <div class="error-box"><CircleAlert size={16} /><div class="grow">{error}</div><button class="btn btn-sm" onclick={load}>Retry</button></div>
+    <div class="error-box"><CircleAlert size={16} /><div class="grow">{error}</div><button class="btn btn-sm" onclick={() => load(false)}>Retry</button></div>
   {:else if loading}
     <div class="card list">
       {#each [1, 2, 3, 4, 5] as _}
@@ -121,6 +140,13 @@
         </button>
       {/each}
     </div>
+    {#if hasMore}
+      <div class="load-more-row">
+        <button class="btn btn-sm" onclick={() => load(true)} disabled={loadingMore}>
+          {#if loadingMore}<span class="spinner" style="width:12px;height:12px;border-width:2px"></span> Loading…{:else}Load more issues{/if}
+        </button>
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -134,4 +160,5 @@
   .assignees { display: flex; align-items: center; margin-top: 3px; }
   .assignees :global(.avatar-fallback) { margin-left: -5px; box-shadow: 0 0 0 2px var(--bg); }
   .row-meta strong { color: var(--text); font-weight: 500; }
+  .load-more-row { display: flex; justify-content: center; padding: 4px 0 8px; }
 </style>

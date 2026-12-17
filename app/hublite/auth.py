@@ -9,7 +9,10 @@ import os
 import subprocess
 import threading
 
-import keyring
+try:
+    import keyring  # type: ignore[import-untyped]
+except ImportError:
+    keyring = None  # type: ignore[assignment]
 
 SERVICE = "hublite"
 ACCOUNT = "github-token"
@@ -32,6 +35,8 @@ def _gh_token() -> str | None:
 
 
 def _keyring_token() -> str | None:
+    if keyring is None:
+        return None
     try:
         return keyring.get_password(SERVICE, ACCOUNT) or None
     except Exception:
@@ -66,8 +71,19 @@ def source() -> str:
     return _source
 
 
+def reload_token() -> str | None:
+    """Force re-discovery of the token from env, keyring, or `gh auth token`."""
+    _load(force=True)
+    return _token
+
+
 def save_token(token: str) -> None:
     global _token, _source, _loaded
+    if keyring is None:
+        raise RuntimeError(
+            "Python `keyring` package is not installed. Install `python3-keyring` (or `pip install keyring`), "
+            "or authenticate via `gh auth login` / `HUBLITE_TOKEN`."
+        )
     token = token.strip()
     keyring.set_password(SERVICE, ACCOUNT, token)
     with _lock:
@@ -76,10 +92,11 @@ def save_token(token: str) -> None:
 
 def clear_saved_token() -> None:
     global _loaded
-    try:
-        keyring.delete_password(SERVICE, ACCOUNT)
-    except Exception:
-        pass
+    if keyring is not None:
+        try:
+            keyring.delete_password(SERVICE, ACCOUNT)
+        except Exception:
+            pass
     with _lock:
         _loaded = False
     _load(force=True)

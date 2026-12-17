@@ -4,7 +4,7 @@
     Keyboard, Info, RefreshCw,
   } from '@lucide/svelte';
   import { call, errText, openExternal } from '../bridge';
-  import { app, onAuthChanged, toggleTheme, toast, refreshBootstrap } from '../app.svelte';
+  import { app, onAuthChanged, toggleTheme, toast } from '../app.svelte';
   import type { Bootstrap } from '../types';
   import ModalShell from './ModalShell.svelte';
   import Avatar from './Avatar.svelte';
@@ -56,8 +56,18 @@
   }
 
   async function signInWithGh() {
-    await refreshBootstrap();
-    await onAuthChanged(await call<Bootstrap>('app.bootstrap'));
+    if (busy) return;
+    busy = 'gh';
+    error = null;
+    try {
+      const data = await call<Bootstrap>('auth.reload_token');
+      await onAuthChanged(data);
+      toast(data.user ? `Signed in as ${data.user.login}.` : 'Refreshed GitHub CLI credentials.', 'success');
+    } catch (err) {
+      error = errText(err);
+    } finally {
+      busy = null;
+    }
   }
 </script>
 
@@ -154,6 +164,7 @@
       <span>Go home</span><span><kbd class="kbd">Alt</kbd> <kbd class="kbd">H</kbd></span>
       <span>Refresh current view</span><span><kbd class="kbd">F5</kbd> or <kbd class="kbd">Ctrl</kbd> <kbd class="kbd">R</kbd></span>
       <span>Back / forward</span><span><kbd class="kbd">Alt</kbd> <kbd class="kbd">←</kbd> / <kbd class="kbd">→</kbd></span>
+      <span>Open settings</span><span><kbd class="kbd">Ctrl</kbd> <kbd class="kbd">,</kbd></span>
       <span>Close dialog or shelf</span><span><kbd class="kbd">Esc</kbd></span>
       <span>Submit comment / commit</span><span><kbd class="kbd">Ctrl</kbd> <kbd class="kbd">Enter</kbd></span>
       <span>Switch repository tabs</span><span><kbd class="kbd">Alt</kbd> <kbd class="kbd">1</kbd> / <kbd class="kbd">2</kbd> / <kbd class="kbd">3</kbd></span>
