@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=HubLite
+GenericName=GitHub Client
+Comment=Lightweight GitHub client with local Git
+Exec=/home/hank-tan/Projects/hublite/run.sh %U
+Icon=/home/hank-tan/Projects/hublite/assets/hublite.svg
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;github;pull;request;issues;
+StartupNotify=true
+StartupWMClass=dev.hublite.app

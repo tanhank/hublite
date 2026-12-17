@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Frontend dependencies and build output
+ui/node_modules/
+ui/dist/
+
+# Local tooling
+.venv/
+*.log
+.DS_Store

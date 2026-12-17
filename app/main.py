@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""HubLite desktop host: GTK window + WebKit webview + a Python bridge.
+
+The UI is a locally built Svelte app. It never loads github.com and never sees
+the GitHub token; every API and git call goes through the bridge in this file.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import traceback
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+APP_DIR = Path(__file__).resolve().parent
+ROOT = APP_DIR.parent
+UI_DIST = ROOT / "ui" / "dist"
+sys.path.insert(0, str(APP_DIR))
+
+import gi  # noqa: E402
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("WebKit2", "4.1")
+
+from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
+import requests  # noqa: E402
+
+from hublite import auth, gitops, state  # noqa: E402
+from hublite.gitops import GitError  # noqa: E402
+from hublite.github import API, ApiError, GitHub  # noqa: E402
+
+VERSION = "0.1.0"
+DEBUG = os.environ.get("HUBLITE_DEBUG", "") not in {"", "0"}
+github = GitHub()
+
+
+def log(*args: Any) -> None:
+    if DEBUG:
+        print("[hublite]", *args, file=sys.stderr, flush=True)
+
+
+# ------------------------------------------------------------------ API methods
+def bootstrap() -> dict[str, Any]:
+    data = state.load()
+    user = None
+    auth_error = None
+    try:
+        user = github.user()
+    except ApiError as exc:
+        auth_error = exc.message
+    return {
+        "version": VERSION,
+        "user": user,
+        "hasToken": bool(auth.get_token()),
+        "tokenSource": auth.source(),
+        "authError": auth_error,
+        "recent": data.get("recent", []),
+        "locals": data.get("locals", []),
+    }
+
+
+def set_token(token: str) -> dict[str, Any]:
+    token = (token or "").strip()
+    if not token:
+        raise ApiError("Paste a GitHub token first.", None, "validation")
+    try:
+        resp = requests.get(
+            f"{API}/user",
+            headers={"Authorization": f"Bearer {token}", "User-Agent": "HubLite/0.1", "Accept": "application/vnd.github+json"},
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise ApiError("Couldn't reach GitHub to check that token.", None, "network") from exc
+    if resp.status_code == 401:
+        raise ApiError("GitHub rejected that token. Check that it hasn't expired and has repo access.", None, "auth")
+    if resp.status_code >= 400:
+        raise ApiError(f"GitHub returned {resp.status_code} while checking the token.", resp.status_code, "api")
+    try:
+        auth.save_token(token)
+    except Exception as exc:
+        raise ApiError(f"Couldn't save the token in your system keychain: {exc}", None, "keyring") from exc
+    github.clear_cache()
+    return bootstrap()
+
+
+def clear_token() -> dict[str, Any]:
+    auth.clear_saved_token()
+    github.clear_cache()
+    return bootstrap()
+
+
+def home_load() -> dict[str, Any]:
+    data = github.home()
+    for repo in data.get("recent_repos") or []:
+        try:
+            state.remember_repo(repo)
+        except Exception:
+            pass
+    return data
+
+
+def repo_view(owner: str, repo: str) -> dict[str, Any]:
+    meta = github.repo(owner, repo)
+    state.remember_repo(meta)
+    branches = github.branches(owner, repo)
+    readme = github.readme(owner, repo, meta["default_branch"])
+    return {"repo": meta, "branches": branches, "readme": readme}
+
+
+def local_open(path: str) -> dict[str, Any]:
+    info = gitops.repo_info(path)
+    info["status"] = gitops.status(info["path"])
+    if info.get("owner") and info.get("repo"):
+        state.remember_repo({
+            "owner": {"login": info["owner"]},
+            "name": info["repo"],
+            "description": None,
+            "private": False,
+            "default_branch": info["status"].get("branch") or "main",
+            "pushed_at": None,
+        })
+    return info
+
+
+def local_clone(owner: str, repo: str, dest: str) -> dict[str, Any]:
+    if not dest or not str(dest).strip():
+        dest = str(Path.home() / "Projects" / repo)
+    info = gitops.clone(owner, repo, dest)
+    state.remember_repo({
+        "owner": {"login": owner},
+        "name": repo,
+        "description": None,
+        "private": False,
+        "default_branch": info["status"].get("branch") or "main",
+        "pushed_at": None,
+    })
+    return info
+
+
+def pick_folder(title: str = "Choose a folder") -> str | None:
+    dlg = Gtk.FileChooserDialog(title=title, transient_for=window_ref[0], action=Gtk.FileChooserAction.SELECT_FOLDER)
+    dlg.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Select", Gtk.ResponseType.ACCEPT)
+    dlg.set_default_response(Gtk.ResponseType.ACCEPT)
+    try:
+        response = dlg.run()
+        return dlg.get_filename() if response == Gtk.ResponseType.ACCEPT else None
+    finally:
+        dlg.destroy()
+
+
+def open_external(url: str) -> None:
+    if isinstance(url, str) and url.startswith(("https://", "http://")):
+        try:
+            subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+
+def _repo_args(p: dict[str, Any]) -> tuple[str, str]:
+    owner = str(p.get("owner") or "").strip()
+    repo = str(p.get("repo") or "").strip()
+    if not owner or not repo:
+        raise ApiError("Repository is missing.", None, "validation")
+    return owner, repo
+
+
+METHODS = {
+    "app.bootstrap": lambda p: bootstrap(),
+    "app.log": lambda p: log("ui:", str(p.get("message", ""))[:2000]) or True,
+    "app.open_external": lambda p: open_external(p.get("url", "")) or True,
+    "dialog.pick_folder": lambda p: pick_folder(str(p.get("title") or "Choose a folder")),
+    "auth.set_token": lambda p: set_token(str(p.get("token") or "")),
+    "auth.clear_token": lambda p: clear_token(),
+    "home.load": lambda p: home_load(),
+    "repo.view": lambda p: repo_view(*_repo_args(p)),
+    "repo.contents": lambda p: github.contents(*_repo_args(p), str(p.get("path") or ""), p.get("ref") or None),
+    "repo.branches": lambda p: github.branches(*_repo_args(p)),
+    "repos.mine": lambda p: github.my_repos(),
+    "repos.search": lambda p: github.search_repos(str(p.get("q") or "")),
+    "issues.list": lambda p: github.list_issues(*_repo_args(p), str(p.get("state") or "open")),
+    "issue.get": lambda p: github.get_issue(*_repo_args(p), int(p.get("number") or 0)),
+    "issue.create": lambda p: github.create_issue(*_repo_args(p), str(p.get("title") or ""), str(p.get("body") or "")),
+    "issue.comment": lambda p: github.comment_issue(*_repo_args(p), int(p.get("number") or 0), str(p.get("body") or "")),
+    "issue.set_state": lambda p: github.set_issue_state(*_repo_args(p), int(p.get("number") or 0), str(p.get("state") or "open")),
+    "pulls.list": lambda p: github.list_pulls(*_repo_args(p), str(p.get("filter") or "open")),
+    "pull.get": lambda p: github.get_pull(*_repo_args(p), int(p.get("number") or 0)),
+    "pull.comment": lambda p: github.comment_pull(*_repo_args(p), int(p.get("number") or 0), str(p.get("body") or "")),
+    "pull.review": lambda p: github.submit_review(*_repo_args(p), int(p.get("number") or 0), str(p.get("event") or ""), str(p.get("body") or "")),
+    "pull.merge": lambda p: github.merge_pull(*_repo_args(p), int(p.get("number") or 0), str(p.get("method") or "merge"), bool(p.get("delete_branch"))),
+    "pull.create": lambda p: github.create_pull(
+        *_repo_args(p),
+        str(p.get("title") or ""),
+        str(p.get("head") or ""),
+        str(p.get("base") or ""),
+        str(p.get("body") or ""),
+        bool(p.get("draft")),
+    ),
+    "local.open": lambda p: local_open(str(p.get("path") or "")),
+    "local.clone": lambda p: local_clone(*_repo_args(p), str(p.get("dest") or "")),
+    "local.remove": lambda p: state.remove_local(str(p.get("path") or "")) or True,
+    "git.status": lambda p: gitops.status(str(p.get("path") or "")),
+    "git.diff": lambda p: gitops.diff_file(str(p.get("path") or ""), str(p.get("file") or ""), bool(p.get("staged")), bool(p.get("untracked"))),
+    "git.stage": lambda p: gitops.stage(str(p.get("path") or ""), list(p.get("files") or [])),
+    "git.unstage": lambda p: gitops.unstage(str(p.get("path") or ""), list(p.get("files") or [])),
+    "git.stage_all": lambda p: gitops.stage_all(str(p.get("path") or "")),
+    "git.unstage_all": lambda p: gitops.unstage_all(str(p.get("path") or "")),
+    "git.commit": lambda p: gitops.commit(str(p.get("path") or ""), str(p.get("message") or ""), bool(p.get("amend"))),
+    "git.branches": lambda p: gitops.branches(str(p.get("path") or "")),
+    "git.switch": lambda p: gitops.switch_branch(str(p.get("path") or ""), str(p.get("name") or "")),
+    "git.create_branch": lambda p: gitops.create_branch(str(p.get("path") or ""), str(p.get("name") or ""), p.get("start_point") or None),
+    "git.fetch": lambda p: gitops.fetch(str(p.get("path") or "")),
+    "git.pull": lambda p: gitops.pull(str(p.get("path") or "")),
+    "git.push": lambda p: gitops.push(str(p.get("path") or "")),
+    "git.checkout_pr": lambda p: gitops.checkout_pr(str(p.get("path") or ""), int(p.get("number") or 0)),
+}
+
+SYNC_METHODS = {"dialog.pick_folder"}
+
+
+def call_method(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    fn = METHODS.get(method)
+    if not fn:
+        return {"ok": False, "error": {"message": f"Unknown method: {method}", "kind": "internal", "status": None}}
+    try:
+        data = fn(params or {})
+        return {"ok": True, "data": data}
+    except (ApiError, GitError) as exc:
+        return {"ok": False, "error": exc.to_dict()}
+    except Exception as exc:  # unexpected bug: log stack for the developer, keep UI alive
+        print(f"[hublite] error in {method}: {exc}", file=sys.stderr, flush=True)
+        traceback.print_exc()
+        return {"ok": False, "error": {"message": f"Unexpected error: {exc}", "kind": "internal", "status": None}}
+
+
+# ------------------------------------------------------------------ local static server
+class UiHandler(SimpleHTTPRequestHandler):
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log("http:", fmt % args)
+
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+
+def start_ui_server() -> tuple[ThreadingHTTPServer, str]:
+    if not (UI_DIST / "index.html").is_file():
+        raise SystemExit(f"UI build not found at {UI_DIST}. Run `bun run build` in ui/ first.")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(UiHandler, directory=str(UI_DIST)))
+    port = server.server_address[1]
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, f"http://127.0.0.1:{port}/"
+
+
+# ------------------------------------------------------------------ GTK app
+window_ref: list[Gtk.ApplicationWindow | None] = [None]
+host_ref: list["Host | None"] = [None]
+
+
+class Host:
+    def __init__(self, app: Gtk.Application, base_url: str) -> None:
+        self.base_url = base_url
+        self.win = Gtk.ApplicationWindow(application=app)
+        window_ref[0] = self.win
+        self.win.set_title("HubLite")
+        self.win.set_default_size(1360, 880)
+        self.win.set_size_request(960, 620)
+
+        self.manager = WebKit2.UserContentManager()
+        self.manager.register_script_message_handler("hublite")
+        self.manager.connect("script-message-received::hublite", self._on_message)
+
+        self.webview = WebKit2.WebView.new_with_user_content_manager(self.manager)
+        settings = self.webview.get_settings()
+        settings.set_enable_javascript(True)
+        settings.set_enable_developer_extras(DEBUG)
+        settings.set_enable_write_console_messages_to_stdout(DEBUG)
+        settings.set_javascript_can_open_windows_automatically(False)
+        settings.set_enable_media(False)
+        bg = Gdk.RGBA()
+        bg.parse("#0d1117")
+        self.webview.set_background_color(bg)
+        self.webview.connect("load-failed", self._on_load_failed)
+        self.webview.connect("decide-policy", self._on_decide_policy)
+        self.webview.connect("create", self._on_create)
+        self.webview.connect("notify::title", self._on_title)
+        self.webview.connect("notify::estimated-load-progress", self._on_progress)
+
+        self.win.add(self.webview)
+        self.win.show_all()
+        log("loading", base_url)
+        self.webview.load_uri(base_url)
+
+    def _on_title(self, webview: Any, _pspec: Any) -> None:
+        title = (webview.get_title() or "").strip()
+        if title:
+            self.win.set_title(title)
+
+    def _on_progress(self, webview: Any, _pspec: Any) -> None:
+        progress = webview.get_estimated_load_progress()
+        if progress >= 1.0 and not getattr(self, "_shown", False):
+            self._shown = True
+            self.win.set_title("HubLite")
+
+    def _on_load_failed(self, _webview: Any, _event: Any, uri: str, error: Any) -> bool:
+        print(f"[hublite] UI failed to load ({uri}): {error.message}", file=sys.stderr, flush=True)
+        return False
+
+    def _on_decide_policy(self, _webview: Any, decision: Any, decision_type: Any) -> bool:
+        if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
+            action = decision.get_navigation_action()
+            uri = action.get_request().get_uri() or ""
+            if uri.startswith(self.base_url) or uri in {"about:blank", ""}:
+                return False
+            if uri.startswith(("http://", "https://")):
+                open_external(uri)
+                decision.ignore()
+                return True
+            decision.ignore()
+            return True
+        if decision_type == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION:
+            uri = decision.get_navigation_action().get_request().get_uri() or ""
+            if uri.startswith(("http://", "https://")):
+                open_external(uri)
+            decision.ignore()
+            return True
+        return False
+
+    def _on_create(self, _webview: Any, navigation_action: Any) -> Any:
+        uri = navigation_action.get_request().get_uri() or ""
+        if uri.startswith(("http://", "https://")):
+            open_external(uri)
+        return None
+
+    def _on_message(self, _manager: Any, js_result: Any) -> None:
+        try:
+            raw = js_result.get_js_value().to_json(0)
+            msg = json.loads(raw)
+            msg_id = msg.get("id")
+            method = msg.get("method")
+            params = msg.get("params") or {}
+        except Exception as exc:
+            print(f"[hublite] bad bridge message: {exc}", file=sys.stderr, flush=True)
+            return
+        if method in SYNC_METHODS:
+            result = call_method(method, params)
+            self._deliver(msg_id, result)
+        else:
+            threading.Thread(target=self._worker, args=(msg_id, method, params), daemon=True).start()
+
+    def _worker(self, msg_id: Any, method: str, params: dict[str, Any]) -> None:
+        if DEBUG:
+            log("call", method)
+        result = call_method(method, params)
+        if DEBUG:
+            if result.get("ok"):
+                log("done", method)
+            else:
+                log("failed", method, str((result.get("error") or {}).get("message", ""))[:200])
+        GLib.idle_add(self._deliver, msg_id, result)
+
+    def _deliver(self, msg_id: Any, result: dict[str, Any]) -> bool:
+        try:
+            ok = "true" if result.get("ok") else "false"
+            payload = json.dumps(result.get("data") if result.get("ok") else result.get("error"), ensure_ascii=True, default=str)
+            script = f"window.__hubliteResolve && window.__hubliteResolve({json.dumps(msg_id)}, {ok}, {payload});"
+            self.webview.evaluate_javascript(script, -1, None, None, None, None, None)
+        except Exception as exc:
+            print(f"[hublite] failed to deliver response: {exc}", file=sys.stderr, flush=True)
+        return False
+
+
+def main() -> None:
+    ui_url = os.environ.get("HUBLITE_UI_URL", "").strip()
+    server = None
+    if ui_url:
+        base_url = ui_url if ui_url.endswith("/") else ui_url + "/"
+    else:
+        server, base_url = start_ui_server()
+    app = Gtk.Application(application_id="dev.hublite.app", flags=0)
+
+    def on_activate(a: Gtk.Application) -> None:
+        host_ref[0] = Host(a, base_url)
+
+    app.connect("activate", on_activate)
+
+    def on_shutdown(*_args: Any) -> None:
+        if server:
+            server.shutdown()
+
+    app.connect("shutdown", on_shutdown)
+
+    def on_signal(*_args: Any) -> None:
+        app.quit()
+
+    import signal
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    try:
+        app.run([])
+    finally:
+        if server:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    main()
