@@ -7,35 +7,71 @@ the GitHub token; every API and git call goes through the bridge in this file.
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import subprocess
 import sys
 import threading
-from concurrent.futures import ThreadPoolExecutor
 import traceback
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
+
+VERSION = "0.2.0-alpha.1"
+
+
+def _handle_cli_flags(argv: list[str]) -> None:
+    if any(a in {"-V", "--version"} for a in argv):
+        print(f"HubLite {VERSION}")
+        raise SystemExit(0)
+    if any(a in {"-h", "--help"} for a in argv):
+        print(
+            f"HubLite {VERSION} — Lightweight GitHub desktop client for Linux\n\n"
+            "Usage: hublite [OPTIONS]\n\n"
+            "Options:\n"
+            "  -V, --version   Show version and exit\n"
+            "  -h, --help      Show this help message and exit\n\n"
+            "Environment variables:\n"
+            "  HUBLITE_TOKEN       GitHub personal access token\n"
+            "  HUBLITE_CONFIG_DIR  Override config directory (~/.config/hublite)\n"
+            "  HUBLITE_DEBUG=1     Enable bridge/HTTP debug logs and WebKit inspector"
+        )
+        raise SystemExit(0)
+
+
+if __name__ == "__main__":
+    _handle_cli_flags(sys.argv[1:])
 
 APP_DIR = Path(__file__).resolve().parent
 ROOT = APP_DIR.parent
 UI_DIST = ROOT / "ui" / "dist"
-sys.path.insert(0, str(APP_DIR))
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
 
-import gi  # noqa: E402
+try:
+    import gi  # noqa: E402
 
-gi.require_version("Gtk", "3.0")
-gi.require_version("Gdk", "3.0")
-gi.require_version("WebKit2", "4.1")
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("WebKit2", "4.1")
 
-from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
+    from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
+except (ImportError, ValueError) as exc:
+    raise SystemExit(
+        f"HubLite requires GTK 3 and WebKit2GTK 4.1 ({exc}).\n"
+        "Install system packages, e.g.:\n"
+        "  Ubuntu/Debian: sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 python3-requests git\n"
+        "  Fedora:        sudo dnf install python3-gobject gtk3 webkit2gtk4.1 python3-requests git\n"
+        "  Arch Linux:    sudo pacman -S python-gobject gtk3 webkit2gtk-4.1 python-requests git"
+    ) from exc
 
 from hublite import auth, gitops, state  # noqa: E402
 from hublite.gitops import GitError  # noqa: E402
 from hublite.github import ApiError, GitHub  # noqa: E402
-
-VERSION = "0.2.0-alpha.1"
 DEBUG = os.environ.get("HUBLITE_DEBUG", "") not in {"", "0"}
 github = GitHub()
 
@@ -267,7 +303,73 @@ class UiHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
 
+def _find_zip_archive() -> Path | None:
+    # When packaged as a single-file executable (zipapp), __file__ lives inside the archive.
+    loader = globals().get("__loader__")
+    archive = getattr(loader, "archive", None)
+    if archive and zipfile.is_zipfile(archive):
+        return Path(archive)
+    for candidate in (Path(sys.argv[0]).resolve(), APP_DIR, ROOT):
+        if candidate.is_file() and zipfile.is_zipfile(candidate):
+            return candidate
+    return None
+
+
+def _load_zip_assets(archive: Path, prefix: str = "ui_dist/") -> dict[str, tuple[bytes, str]]:
+    assets: dict[str, tuple[bytes, str]] = {}
+    with zipfile.ZipFile(archive, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir() or not info.filename.startswith(prefix):
+                continue
+            rel = info.filename[len(prefix):].lstrip("/")
+            if not rel:
+                continue
+            ctype, _ = mimetypes.guess_type(rel)
+            if rel.endswith(".js"):
+                ctype = "application/javascript; charset=utf-8"
+            elif rel.endswith(".css"):
+                ctype = "text/css; charset=utf-8"
+            elif rel.endswith(".html"):
+                ctype = "text/html; charset=utf-8"
+            elif rel.endswith(".svg"):
+                ctype = "image/svg+xml"
+            assets[rel] = (zf.read(info), ctype or "application/octet-stream")
+    return assets
+
+
+class MemoryUiHandler(BaseHTTPRequestHandler):
+    assets: dict[str, tuple[bytes, str]] = {}
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        log("http:", fmt % args)
+
+    def do_GET(self) -> None:
+        raw_path = unquote(urlsplit(self.path).path).lstrip("/")
+        if not raw_path:
+            raw_path = "index.html"
+        entry = self.assets.get(raw_path) or self.assets.get("index.html")
+        if entry is None:
+            self.send_error(404, "Not Found")
+            return
+        body, ctype = entry
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+
 def start_ui_server() -> tuple[ThreadingHTTPServer, str]:
+    archive = _find_zip_archive()
+    if archive is not None:
+        assets = _load_zip_assets(archive)
+        if "index.html" in assets:
+            handler = type("BoundMemoryUiHandler", (MemoryUiHandler,), {"assets": assets})
+            server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            return server, f"http://127.0.0.1:{port}/"
     if not (UI_DIST / "index.html").is_file():
         raise SystemExit(f"UI build not found at {UI_DIST}. Run `bun run build` in ui/ first.")
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(UiHandler, directory=str(UI_DIST)))
@@ -404,6 +506,7 @@ class Host:
 
 
 def main() -> None:
+    _handle_cli_flags(sys.argv[1:])
     ui_url = os.environ.get("HUBLITE_UI_URL", "").strip()
     server = None
     if ui_url:

@@ -2,7 +2,23 @@
 
 A fast, lightweight GitHub client for the Linux desktop with a github.com-like layout and first-class local Git basics. The UI is custom Svelte 5 rendered in the system WebKitGTK view; data comes from the GitHub REST API and the system `git` binary through a small Python host. It never embeds github.com, and your GitHub token never reaches the web UI.
 
-## Quick start
+## Install (Linux)
+
+One-line installer (downloads the latest GitHub Release binary, verifies SHA256, and installs `~/.local/bin/hublite` + desktop launcher):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tanhank/hublite/main/scripts/install-online.sh | bash
+```
+
+To uninstall:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/tanhank/hublite/main/scripts/install-online.sh | bash -s -- --uninstall
+```
+
+You can also grab the standalone `hublite` executable, `.tar.gz` archive, or `.deb` package directly from [GitHub Releases](https://github.com/tanhank/hublite/releases).
+
+## Build & run from source
 
 ```bash
 ./run.sh            # installs deps & builds ui/dist if missing, then launches
@@ -67,7 +83,10 @@ scripts/smoke_ui.py    end-to-end UI smoke test
 tests/                 backend unit tests (diffparse, gitops, github, state)
 assets/hublite.svg     app icon
 packaging/             relocatable .desktop entry template
-run.sh / install.sh    launcher and desktop entry installer
+run.sh / install.sh    launcher and local desktop entry installer
+scripts/build_release.py builds standalone Linux binary, tarball, .deb, and SHA256SUMS.txt
+scripts/install-online.sh one-line curl installer for Linux releases
+.github/workflows/     CI checks (ci.yml) and tag-triggered binary releases (release.yml)
 ```
 
 State lives in `~/.config/hublite/state.json` (`HUBLITE_CONFIG_DIR` overrides). Set `HUBLITE_DEBUG=1` for bridge/network logging and developer extras.

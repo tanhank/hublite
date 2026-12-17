@@ -10,3 +10,6 @@ ui/dist/
 .venv/
 *.log
 .DS_Store
+
+# Release artifacts
+dist/

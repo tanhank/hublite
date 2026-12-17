@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend tests (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: python3 -m pip install --upgrade requests
+
+      - name: Syntax check
+        run: python3 -m py_compile app/main.py app/hublite/*.py tests/*.py scripts/build_release.py scripts/smoke_ui.py
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  frontend:
+    name: Frontend check & build (Svelte 5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install UI dependencies
+        working-directory: ui
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck (svelte-check)
+        working-directory: ui
+        run: bun run check
+
+      - name: Production build
+        working-directory: ui
+        run: bun run build
+
+      - name: Verify UI bundle
+        run: |
+          test -f ui/dist/index.html
+          du -sh ui/dist
+
+  package-smoke:
+    name: Binary package smoke test
+    needs: [backend, frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build release artifacts
+        run: python3 scripts/build_release.py
+
+      - name: Verify binary CLI & checksums
+        run: |
+          ./dist/hublite --version
+          ./dist/hublite --help >/dev/null
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist/

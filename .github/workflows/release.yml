@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0-alpha.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & publish Linux release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          if echo "${TAG}" | grep -qE '-(alpha|beta|rc)'; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run backend tests
+        run: |
+          python3 -m pip install --upgrade requests
+          python3 -m unittest discover -s tests -v
+
+      - name: Run frontend check & build
+        working-directory: ui
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          bun run build
+
+      - name: Build Linux release binaries & packages
+        run: |
+          python3 scripts/build_release.py --version "${{ steps.meta.outputs.tag }}" --skip-ui-build
+          ./dist/hublite --version
+          # Stamp a release-bound copy of the one-line installer
+          sed "s|HUBLITE_REPO:-[^}]*|HUBLITE_REPO:-${{ github.repository }}|g" scripts/install-online.sh > dist/install.sh
+          chmod +x dist/install.sh
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: HubLite ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          body: |
+            ### One-line Linux install
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/install-online.sh | bash
+            ```
+
+            ### Manual download
+            - **`hublite`**: standalone single-file Linux executable (`chmod +x hublite && ./hublite`)
+            - **`hublite-${{ steps.meta.outputs.tag }}-linux.tar.gz`**: portable archive with binary, icon, and `.desktop` launcher
+            - **`hublite_*.deb`**: Debian / Ubuntu package (`sudo apt install ./hublite_*.deb`)
+            - **`SHA256SUMS.txt`**: SHA256 verification checksums
+          files: |
+            dist/hublite
+            dist/hublite-*-linux.tar.gz
+            dist/hublite_*_all.deb
+            dist/install.sh
+            dist/SHA256SUMS.txt
